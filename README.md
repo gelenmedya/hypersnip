@@ -25,7 +25,7 @@ are planned. Screen recording is planned as a separate add-on. Please report wha
   do not compose in the text tool.
 
 Settings live in `%APPDATA%\hypersnip\settings.toml` (`HYPERSNIP_CONFIG_DIR` for a test copy; `HYPERSNIP_MULTI_INSTANCE=1`
-lets a second copy run beside the first). Licence: MIT.
+lets a second copy run beside the first). The hotkey is recorded in Settings by pressing the shortcut, Print Screen included. Licence: MIT.
 
 Credits: the bolt in the logo is Lucide's "zap" (ISC); the interface font is Inal Sans (SIL OFL 1.1, see
 `assets/fonts/InalSans-OFL.txt`).

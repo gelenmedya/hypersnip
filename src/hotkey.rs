@@ -7,6 +7,11 @@ pub const CTRL: u32 = 0x2;
 pub const SHIFT: u32 = 0x4;
 pub const WIN: u32 = 0x8;
 
+/// The virtual-key code of Print Screen, which Windows does not hand a focused window as
+/// a key-down message (it comes as key-up, and the GPUI backend drops the key too), so the
+/// settings capture polls it directly while the hotkey field is waiting instead.
+pub const PRINT_SCREEN_VK: u32 = 0x2C;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub mods: u32,
@@ -16,7 +21,7 @@ pub struct Hotkey {
 
 /// The names of the keys that are not a letter or a digit: (name, virtual-key code).
 const NAMED: &[(&str, u32)] = &[
-    ("PrintScreen", 0x2C),
+    ("PrintScreen", PRINT_SCREEN_VK),
     ("Insert", 0x2D),
     ("Delete", 0x2E),
     ("Home", 0x24),
@@ -56,6 +61,13 @@ impl Hotkey {
         // (Shift alone is not enough: Shift+S would take a capital letter away from typing)
         let strong = mods & (CTRL | ALT | WIN) != 0;
         (strong || function_key).then_some(Hotkey { mods, vk })
+    }
+
+    /// A key the capture field took, with the modifiers held with it: `None` when it is no
+    /// hotkey (a letter alone would take that letter away from typing, and the field keeps waiting).
+    pub fn captured(mods: u32, vk: u32) -> Option<Hotkey> {
+        let hotkey = Hotkey { mods, vk };
+        Hotkey::parse(&hotkey.text()).is_some().then_some(hotkey)
     }
 
     /// The text the setting stores and the settings window shows.
@@ -134,6 +146,18 @@ mod tests {
         assert_eq!(Hotkey::parse("F1"), Some(Hotkey { mods: 0, vk: 0x70 }));
         assert_eq!(Hotkey::parse("Ctrl+F24"), Some(Hotkey { mods: CTRL, vk: 0x87 }));
         assert_eq!(Hotkey::parse("Ctrl+7"), Some(Hotkey { mods: CTRL, vk: 0x37 }));
+    }
+
+    #[test]
+    fn a_captured_print_screen_is_a_hotkey_with_the_modifiers_held() {
+        assert_eq!(Hotkey::captured(0, PRINT_SCREEN_VK), Some(Hotkey { mods: 0, vk: PRINT_SCREEN_VK }));
+        assert_eq!(Hotkey::captured(CTRL | ALT, PRINT_SCREEN_VK).map(|h| h.text()), Some("Ctrl+Alt+PrintScreen".to_string()));
+    }
+
+    #[test]
+    fn a_captured_letter_alone_is_no_hotkey() {
+        assert_eq!(Hotkey::captured(0, 0x53), None);
+        assert_eq!(Hotkey::captured(SHIFT, 0x53), None);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::hotkey::{self, Hotkey};
 use crate::look::{self, Look};
 use crate::settings::{self, AfterSnip, Format, Settings};
 use crate::text;
-use crate::win::autostart;
+use crate::win::{autostart, hotkey_host};
 
 pub const WIDTH: f32 = 540.0;
 pub const HEIGHT: f32 = 720.0;
@@ -234,6 +234,46 @@ impl SettingsView {
         .detach();
     }
 
+    /// Takes the shortcut the field captured: stores it and re-registers the hotkey.
+    fn apply_captured(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
+        self.capturing = false;
+        self.change(cx, |s| s.hotkey = hotkey.text());
+        crate::hotkey_changed(cx);
+    }
+
+    fn start_capturing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capturing = true;
+        self.focus.focus(window, cx);
+        hotkey_host::clear_print_screen();
+        cx.notify();
+        // Windows sends a window only a key-up for Print Screen, and the GPUI backend drops
+        // that key entirely, so no key-down ever reaches the field for it: while the field
+        // waits, poll the key itself (with whatever modifiers are held with it) instead.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                let Ok(keep_waiting) = this.update(cx, |this, cx| {
+                    if !this.capturing {
+                        return false;
+                    }
+                    if hotkey_host::print_screen_pressed()
+                        && let Some(hotkey) = Hotkey::captured(hotkey_host::polled_mods(), hotkey::PRINT_SCREEN_VK)
+                    {
+                        this.apply_captured(hotkey, cx);
+                        return false;
+                    }
+                    true
+                }) else {
+                    break;
+                };
+                if !keep_waiting {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn key_pressed(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if !self.capturing {
             return;
@@ -252,14 +292,8 @@ impl SettingsView {
                 mods |= bit;
             }
         }
-        let text = Hotkey { mods, vk }.text();
-        // (a letter alone would take that letter away from typing: it is not a hotkey, and the field keeps waiting)
-        if Hotkey::parse(&text).is_none() {
-            return;
-        }
-        self.capturing = false;
-        self.change(cx, |s| s.hotkey = text);
-        crate::hotkey_changed(cx);
+        let Some(hotkey) = Hotkey::captured(mods, vk) else { return };
+        self.apply_captured(hotkey, cx);
     }
 }
 
@@ -356,11 +390,7 @@ impl Render for SettingsView {
                     .min_w(px(120.))
                     .justify_center()
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_pressed(ev, cx)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.capturing = true;
-                        this.focus.focus(window, cx);
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.start_capturing(window, cx))),
             )
             .when(!s.hotkey.is_empty() && !capturing, |d| {
                 d.child(chip("hotkey-clear", text::clear(), false, &look).on_click(cx.listener(|this, _, _, cx| {

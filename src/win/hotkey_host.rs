@@ -9,14 +9,16 @@ use std::thread::JoinHandle;
 use futures::channel::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_HOTKEY, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::hotkey::Hotkey;
+use crate::hotkey::{self, Hotkey};
 
 const WM_APPLY_HOTKEY: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
@@ -25,6 +27,43 @@ static SENDER: OnceLock<UnboundedSender<()>> = OnceLock::new();
 static HWND_OF: AtomicIsize = AtomicIsize::new(0);
 static WANTED: Mutex<Option<Hotkey>> = Mutex::new(None);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Clears a press of Print Screen left latched from before: the capture field polls the key
+/// itself, and a press made before it started waiting must not be taken as the shortcut.
+pub fn clear_print_screen() {
+    // SAFETY: GetAsyncKeyState takes any virtual-key code and only reads the key state
+    unsafe {
+        let _ = GetAsyncKeyState(hotkey::PRINT_SCREEN_VK as i32);
+    }
+}
+
+/// Whether Print Screen was pressed since the last look: Windows hands a window only a
+/// key-up for it (and the GPUI backend drops the key), so there is no key-down to listen for.
+pub fn print_screen_pressed() -> bool {
+    // SAFETY: as above
+    unsafe { (GetAsyncKeyState(hotkey::PRINT_SCREEN_VK as i32) as u16 & 0x8001) != 0 }
+}
+
+/// The modifier bits held now, as `RegisterHotKey` has them.
+pub fn polled_mods() -> u32 {
+    // SAFETY: as above
+    unsafe {
+        let mut mods = 0;
+        if GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 {
+            mods |= hotkey::CTRL;
+        }
+        if GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 {
+            mods |= hotkey::ALT;
+        }
+        if GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 {
+            mods |= hotkey::SHIFT;
+        }
+        if GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0 {
+            mods |= hotkey::WIN;
+        }
+        mods
+    }
+}
 
 /// The thread. Dropping it takes the hotkey away.
 pub struct HotkeyHost {
