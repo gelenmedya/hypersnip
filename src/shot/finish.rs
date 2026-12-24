@@ -16,6 +16,7 @@ use crate::snip::clip::{ClipApi, SystemClipboard, write};
 use crate::snip::encode::{Formats, file_bytes};
 use crate::snip::frame::{Part, crop_parts};
 use crate::snip::save::{LocalTime, save_file};
+use crate::snip::tone::Linear;
 
 /// One captured monitor as the overlay holds it: its place on the virtual screen and the picture, which the overlay draws and the cut
 /// reads. The pixels live once, inside the picture (B G R A, top row first).
@@ -25,6 +26,8 @@ pub struct Source {
     pub width: u32,
     pub height: u32,
     pub image: Arc<RenderImage>,
+    /// The monitor in light values, when it has HDR highlights: the cut takes them from here.
+    pub light: Option<Arc<Linear>>,
 }
 
 impl Source {
@@ -33,12 +36,12 @@ impl Source {
     pub fn from_frame(rect: Rect, f: crate::snip::frame::Frame) -> Option<Source> {
         let (width, height) = (f.width, f.height);
         let buf = image::RgbaImage::from_raw(width, height, f.bgra)?;
-        Some(Source { rect, width, height, image: Arc::new(RenderImage::new(vec![image::Frame::new(buf)])) })
+        Some(Source { rect, width, height, image: Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), light: None })
     }
 
     pub(super) fn part(&self) -> Part<'_> {
         // (a picture without bytes makes a part of the wrong size, which the cut refuses)
-        Part { rect: self.rect, width: self.width, height: self.height, bgra: self.image.as_bytes(0).unwrap_or(&[]) }
+        Part { rect: self.rect, width: self.width, height: self.height, bgra: self.image.as_bytes(0).unwrap_or(&[]), light: self.light.as_deref() }
     }
 }
 
@@ -226,8 +229,8 @@ mod tests {
 
     fn two_monitors<'a>(a: &'a Frame, b: &'a Frame) -> Vec<Part<'a>> {
         vec![
-            Part { rect: Rect::new(0, 0, 200, 100), width: 200, height: 100, bgra: &a.bgra },
-            Part { rect: Rect::new(-120, -50, 0, 250), width: 120, height: 300, bgra: &b.bgra },
+            Part { rect: Rect::new(0, 0, 200, 100), width: 200, height: 100, bgra: &a.bgra, light: None },
+            Part { rect: Rect::new(-120, -50, 0, 250), width: 120, height: 300, bgra: &b.bgra, light: None },
         ]
     }
 
@@ -269,7 +272,7 @@ mod tests {
         use crate::annot::model::{Color, Doc, FRect, Kind, Tool};
         // a monitor left of the primary one: its pixels are at negative coordinates
         let f = Frame::filled(100, 80, [10, 20, 30, 255]);
-        let part = Part { rect: Rect::new(-100, 0, 0, 80), width: 100, height: 80, bgra: &f.bgra };
+        let part = Part { rect: Rect::new(-100, 0, 0, 80), width: 100, height: 80, bgra: &f.bgra, light: None };
         let region = Rect::new(-90, 10, -30, 60);
         let mut d = Doc::new(region, Rect::new(-100, 0, 0, 80), 1.0, Color(255, 0, 0));
         d.tool = Tool::Rect;
@@ -381,7 +384,7 @@ mod tests {
         assert_eq!(made.outcome.size, None);
         assert!(made.file.is_none() && clip.stored.is_empty() && !s.0.exists());
         // a part whose bytes are not its size
-        let short = [Part { rect: Rect::new(0, 0, 10, 10), width: 10, height: 10, bgra: &[0; 12] }];
+        let short = [Part { rect: Rect::new(0, 0, 10, 10), width: 10, height: 10, bgra: &[0; 12], light: None }];
         assert_eq!(process(&short, Rect::new(0, 0, 5, 5), None, &mut clip, &NOW, &out()).outcome.size, None);
     }
 

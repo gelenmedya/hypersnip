@@ -57,6 +57,7 @@ pub mod plan;
 mod recording;
 mod toolbar;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -313,6 +314,8 @@ fn lay_kept(mut c: Captured, id: u64) -> Result<(Captured, Option<Rect>), Gone> 
         .into_rgba8();
     let on = plan::toolbar_monitor(crate::snip::place::cursor(), &c.monitors);
     let Some((rect, frame)) = c.shot.parts.get_mut(on) else { return Err(Gone::No("no monitor to show the snip on".into())) };
+    // (the kept snip is laid into the picture only: the light values would bring the screen under it back)
+    c.shot.lights.retain(|(r, _)| r != rect);
     let (fw, fh) = (frame.width, frame.height);
     let picture = if picture.width() > fw || picture.height() > fh {
         let k = (fw as f32 / picture.width() as f32).min(fh as f32 / picture.height() as f32);
@@ -422,14 +425,15 @@ fn hidden_popup(x: f32, y: f32, w: f32, h: f32, display: Option<DisplayId>, back
 /// The overlay over the captured screen. `chosen`: a region chosen already (a kept snip opened again): it opens with the drawing
 /// tools, and the mode toolbar is not made.
 fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
-    let Captured { shot, monitors, windows, took } = captured;
+    let Captured { mut shot, monitors, windows, took } = captured;
     log::info!("snip: {} monitor(s) captured in {} ms, {} window(s) listed", monitors.len(), took.as_millis(), windows.len());
     let mut sources = Vec::with_capacity(shot.parts.len());
     for (rect, f) in shot.parts {
         // (the bytes move into the picture: no second copy of a screen)
-        let Some(source) = Source::from_frame(rect, f) else {
+        let Some(mut source) = Source::from_frame(rect, f) else {
             return fail("a captured picture is not the size it says", &monitors, cx);
         };
+        source.light = shot.lights.iter().position(|(r, _)| *r == rect).map(|i| Arc::new(shot.lights.swap_remove(i).1));
         sources.push(source);
     }
     if sources.len() != monitors.len() {

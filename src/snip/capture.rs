@@ -145,6 +145,9 @@ pub fn capture_screen() -> Result<(Shot, Vec<Monitor>, Duration), String> {
     }
     for (rect, light) in lights {
         shot.parts.push((rect, Frame { width: light.width, height: light.height, bgra: light.to_bgra(&tone::Table::new(light.white)) }));
+        if light.has_highlights() {
+            shot.lights.push((rect, light));
+        }
     }
     // (the overlay finds a monitor's picture by the monitor's place in the list)
     shot.parts.sort_by_key(|(rect, _)| mons.iter().position(|m| m.rect == *rect));
