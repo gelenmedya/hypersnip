@@ -8,8 +8,11 @@
 //! tens of milliseconds, needs no device and no first-frame wait, and cannot fail because someone else has a duplication open. Its
 //! limits are the ones Windows' own GDI capture has: a window excluded from capture (`WDA_EXCLUDEFROMCAPTURE`, which the glass engine
 //! sets on its own windows when it works by Desktop Duplication) is left out unless temporarily revealed (which [`capture_screen`] does
-//! by freezing affinity HyperGlass windows and lifting `WDA_EXCLUDEFROMCAPTURE` across the `BitBlt` grab), a protected video surface is
-//! black, and an HDR monitor is captured as its SDR rendering.
+//! by freezing affinity HyperGlass windows and lifting `WDA_EXCLUDEFROMCAPTURE` across the `BitBlt` grab), and a protected video surface
+//! is black.
+//!
+//! EXCEPT WITH HDR ON. GDI's picture of an HDR monitor is blown out (`tone.rs`), so such a monitor is taken by a short capture session
+//! (`hdr.rs`), device and first-frame wait included; the `BitBlt` is what is left when that fails.
 //!
 //! NEEDS A PER-MONITOR-DPI-AWARE PROCESS (the app is; a probe calls `desktop::monitors::make_process_per_monitor_aware` first): in an
 //! unaware process the device context and the rectangles are scaled to 96 dpi and the picture would be a blurred, smaller copy.
@@ -31,6 +34,7 @@ use windows::core::BOOL;
 
 use super::frame::{Frame, Shot};
 use super::geom::{Monitor, Win};
+use super::{hdr, tone};
 
 /// What a capture brings.
 pub struct Captured {
@@ -112,12 +116,21 @@ pub fn capture_screen() -> Result<(Shot, Vec<Monitor>, Duration), String> {
     }
     let mut shot = Shot::default();
     let mut err = None;
+    let blown_out = |e: &String| log::warn!("snip: the HDR picture of a monitor failed, its colours will be blown out: {e}");
+    // (made ready before the reveal, which rustyfiles ends by itself after half a second)
+    let with_hdr: Vec<_> = hdr::monitors().into_iter().filter_map(|h| Some((h.rect, hdr::Session::open(&h, h.rect).inspect_err(blown_out).ok()?))).collect();
+    let mut lights = Vec::new();
     // rustyfiles' HyperGlass windows keep themselves out of screen captures (`WDA_EXCLUDEFROMCAPTURE`) where the glass works by
     // Desktop Duplication; rf-glass asks every such window, in every rustyfiles process, to freeze and show itself for the length of
     // the grab, as rustyfiles' own snip does. Without it HyperSnip outlined a rustyfiles window but the picture had none (the
     // rustyfiles Discord, 2026-12-19). A no-op where nothing is excluded (Windows 11's capture sessions).
     let reveal = rf_glass::reveal_for_capture();
     for m in &mons {
+        let light = with_hdr.iter().find(|(rect, _)| *rect == m.rect).and_then(|(_, s)| s.still().inspect_err(blown_out).ok());
+        if let Some(light) = light {
+            lights.push((m.rect, light));
+            continue;
+        }
         match grab(screen, m.rect) {
             Ok(f) => shot.parts.push((m.rect, f)),
             Err(e) => {
@@ -130,6 +143,11 @@ pub fn capture_screen() -> Result<(Shot, Vec<Monitor>, Duration), String> {
     unsafe {
         ReleaseDC(None, screen);
     }
+    for (rect, light) in lights {
+        shot.parts.push((rect, Frame { width: light.width, height: light.height, bgra: light.to_bgra(&tone::Table::new(light.white)) }));
+    }
+    // (the overlay finds a monitor's picture by the monitor's place in the list)
+    shot.parts.sort_by_key(|(rect, _)| mons.iter().position(|m| m.rect == *rect));
     match err {
         Some(e) => Err(e),
         None => Ok((shot, mons, started.elapsed())),

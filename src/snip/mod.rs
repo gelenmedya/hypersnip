@@ -11,6 +11,8 @@
 //! | `save.rs` | `<Screen snip> YYYY-MM-DD HHmmss.<ext>` in the chosen folder, never overwriting | a folder of the test's own |
 //! | `clip.rs` | the order of clipboard calls over a small trait | a fake that records; the real clipboard is never touched by a test |
 //! | `capture.rs` | `BitBlt` of every monitor (and the window list), why GDI | the pure window filter; the capture itself by a run |
+//! | `hdr.rs` | the monitors with HDR on, their white level and their picture in half floats (a capture session) | by a run |
+//! | `tone.rs` | those half floats as the sRGB bytes of a snip | pure |
 //! | `keys.rs` | Escape, Tab and F, and while annotating the tool, text and edit keys, taken away from the program under the overlay (a hook for those keys, only while the overlay is up) | the pure state machine and the decision |
 //! | `kept.rs` | the copies a Windows notification opens again, and the `hypersnip:snip/<id>` address it opens | a folder of the test's own; the address parser |
 //! | `copy.rs` | `--copy <address>`: a kept snip or a GIF on the clipboard again, without a window (HyperIsland's Copy button) | the address parser |
@@ -28,8 +30,10 @@ pub mod encode;
 pub mod frame;
 pub mod geom;
 pub mod gif;
+pub mod hdr;
 pub mod keys;
 pub mod kept;
 pub mod model;
 pub mod place;
 pub mod save;
+pub mod tone;
