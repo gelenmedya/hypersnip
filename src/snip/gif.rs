@@ -15,6 +15,10 @@
 //! WHY NO `CAPTUREBLT`. The snip's one picture uses it (layered windows); taken fifteen times a second it makes the pointer flicker on
 //! some machines, and with the desktop composed (every supported Windows) the screen's device context already holds layered windows.
 //! Windows that are kept out of capture (`WDA_EXCLUDEFROMCAPTURE`, the recording's own indicator) stay out of the clip.
+//!
+//! WITH HDR ON the screen's device context is blown out (`tone.rs`): the part of the region on such a monitor comes from a capture
+//! session (`hdr.rs`) that runs as long as the recording. Its highlights are cut off at white and not rolled off as a snip's are: that
+//! depends on the brightest pixel, and the whole clip would flicker with it.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -262,6 +266,33 @@ fn to_rgba(mut px: Vec<u8>, w: u32, h: u32, ow: u32, oh: u32) -> Vec<u8> {
     }
 }
 
+/// The part of the region on a monitor with HDR on.
+#[cfg(windows)]
+struct Light {
+    at: crate::rect::Rect,
+    session: super::hdr::Session,
+    table: super::tone::Table,
+    /// The last picture (none comes while nothing changes).
+    bgra: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl Light {
+    fn open(m: &super::hdr::HdrMonitor, at: crate::rect::Rect) -> Result<Light, String> {
+        let session = super::hdr::Session::open(m, at)?;
+        let first = session.still()?;
+        let table = super::tone::Table::new(first.white);
+        Ok(Light { at, bgra: first.to_bgra(&table), session, table })
+    }
+
+    fn refresh(&mut self) -> Result<(), String> {
+        if let Some(l) = self.session.take()? {
+            self.bgra = l.to_bgra(&self.table);
+        }
+        Ok(())
+    }
+}
+
 /// The screen's device context, a memory one and a DIB section the size of the region, kept for the whole recording.
 #[cfg(windows)]
 struct Grabber {
@@ -271,6 +302,7 @@ struct Grabber {
     dib: windows::Win32::Graphics::Gdi::HBITMAP,
     old: windows::Win32::Graphics::Gdi::HGDIOBJ,
     bits: *mut u8,
+    lights: Vec<Light>,
 }
 
 #[cfg(windows)]
@@ -314,7 +346,17 @@ impl Grabber {
                 }
             };
             let old = SelectObject(mem, dib.into());
-            Ok(Grabber { region, screen, mem, dib, old, bits: bits as *mut u8 })
+            let lights = super::hdr::monitors()
+                .iter()
+                .filter_map(|m| {
+                    let at = m.rect.intersect(&region);
+                    if at.is_empty() {
+                        return None;
+                    }
+                    Light::open(m, at).inspect_err(|e| log::warn!("gif: no HDR picture of a monitor, its colours will be blown out: {e}")).ok()
+                })
+                .collect();
+            Ok(Grabber { region, screen, mem, dib, old, bits: bits as *mut u8, lights })
         }
     }
 
@@ -322,12 +364,29 @@ impl Grabber {
     fn take(&mut self) -> Result<Vec<u8>, String> {
         use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, SRCCOPY};
         let (w, h) = (self.region.width(), self.region.height());
+        self.lights.retain_mut(|l| l.refresh().inspect_err(|e| log::warn!("gif: the HDR picture of a monitor ended, its colours will be blown out: {e}")).is_ok());
         unsafe {
-            BitBlt(self.mem, 0, 0, w, h, Some(self.screen), self.region.left, self.region.top, SRCCOPY).map_err(|e| format!("BitBlt: {e}"))?;
-            self.draw_pointer();
+            if !self.lights.iter().any(|l| l.at == self.region) {
+                BitBlt(self.mem, 0, 0, w, h, Some(self.screen), self.region.left, self.region.top, SRCCOPY).map_err(|e| format!("BitBlt: {e}"))?;
+            }
             let _ = GdiFlush();
             let len = w as usize * h as usize * 4;
+            self.lay_lights(std::slice::from_raw_parts_mut(self.bits, len));
+            self.draw_pointer();
+            let _ = GdiFlush();
             Ok(std::slice::from_raw_parts(self.bits, len).to_vec())
+        }
+    }
+
+    /// Lays the HDR monitors' parts into the region's picture.
+    fn lay_lights(&self, out: &mut [u8]) {
+        let row = self.region.width() as usize * 4;
+        for l in &self.lights {
+            let (x, y) = ((l.at.left - self.region.left) as usize * 4, (l.at.top - self.region.top) as usize);
+            let run = l.at.width() as usize * 4;
+            for (from, to) in l.bgra.chunks_exact(run).zip(out.chunks_exact_mut(row).skip(y)) {
+                to[x..x + run].copy_from_slice(from);
+            }
         }
     }
 
