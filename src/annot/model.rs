@@ -146,7 +146,7 @@ pub enum Kind {
     Text { at: PtF, text: String, ext: (f32, f32) },
     Pencil(Vec<PtF>),
     Marker(Vec<PtF>),
-    Number { at: PtF, n: u32, label: String, label_ext: (f32, f32) },
+    Number { at: PtF, n: u32, arrow: Option<PtF>, label: String, label_ext: (f32, f32) },
     Censor { r: FRect, mode: CensorMode },
     Spotlight(FRect),
 }
@@ -166,6 +166,10 @@ pub const STROKES: [f32; 3] = [2.5, 4.0, 7.0];
 pub const TEXT_PX: [f32; 3] = [16.0, 22.0, 32.0];
 /// The numbered marker's radius.
 pub const NUMBER_R: [f32; 3] = [11.0, 15.0, 21.0];
+/// The stroke width of the arrow dragged out of a numbered marker, proportional to its radius.
+pub fn number_arrow_width(radius: f32) -> f32 {
+    (radius * 0.27).max(2.0)
+}
 /// The marker (highlighter) is this many times wider than the stroke of the same size, and translucent.
 pub const MARKER_FACTOR: f32 = 4.0;
 pub const MARKER_ALPHA: f32 = 0.38;
@@ -224,9 +228,14 @@ impl Item {
             Kind::Censor { r, .. } => *r,
             Kind::Text { at, ext, .. } => FRect { l: at.0, t: at.1, r: at.0 + ext.0, b: at.1 + ext.1 },
             Kind::Pencil(v) | Kind::Marker(v) => pts(v),
-            Kind::Number { at, label, label_ext, .. } => {
-                step_label_pill(*at, self.width, label, *label_ext, false)
-                    .unwrap_or(FRect { l: at.0 - self.width, t: at.1 - self.width, r: at.0 + self.width, b: at.1 + self.width })
+            Kind::Number { at, arrow, label, label_ext, .. } => {
+                let disc = step_label_pill(*at, self.width, label, *label_ext, false)
+                    .unwrap_or(FRect { l: at.0 - self.width, t: at.1 - self.width, r: at.0 + self.width, b: at.1 + self.width });
+                if let Some(tip) = arrow {
+                    disc.union(&FRect::from_pts(*at, *tip).inflate(number_arrow_width(self.width) / 2.0))
+                } else {
+                    disc
+                }
             }
         };
         r.inflate(pad)
@@ -257,8 +266,9 @@ impl Item {
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
             Kind::Pencil(v) => polyline_hit(v, p, half + tol),
             Kind::Marker(v) => polyline_hit(v, p, half * MARKER_FACTOR + tol),
-            Kind::Number { at, label, label_ext, .. } => {
+            Kind::Number { at, arrow, label, label_ext, .. } => {
                 ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= self.width + tol
+                    || arrow.is_some_and(|tip| dist_to_segment(p, *at, tip) <= number_arrow_width(self.width) / 2.0 + tol)
                     || step_label_pill(*at, self.width, label, *label_ext, false).is_some_and(|pill| pill.inflate(tol).contains(p))
             }
         }
@@ -275,7 +285,9 @@ impl Item {
             Kind::Text { at, text, ext } => Kind::Text { at: mv(*at), text: text.clone(), ext: *ext },
             Kind::Pencil(v) => Kind::Pencil(v.iter().map(|p| mv(*p)).collect()),
             Kind::Marker(v) => Kind::Marker(v.iter().map(|p| mv(*p)).collect()),
-            Kind::Number { at, n, label, label_ext } => Kind::Number { at: mv(*at), n: *n, label: label.clone(), label_ext: *label_ext },
+            Kind::Number { at, n, arrow, label, label_ext } => {
+                Kind::Number { at: mv(*at), n: *n, arrow: arrow.map(mv), label: label.clone(), label_ext: *label_ext }
+            }
             Kind::Censor { r, mode } => Kind::Censor { r: r.translate(d), mode: *mode },
             Kind::Spotlight(r) => Kind::Spotlight(r.translate(d)),
         };
@@ -286,6 +298,7 @@ impl Item {
     pub fn grips(&self) -> Vec<(Grip, PtF)> {
         match &self.kind {
             Kind::Arrow { a, b } | Kind::Line { a, b } => vec![(Grip::Start, *a), (Grip::End, *b)],
+            Kind::Number { at, arrow: Some(tip), .. } => vec![(Grip::Start, *at), (Grip::End, *tip)],
             Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) | Kind::Censor { r, .. } => handle_points(*r).into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect(),
             _ => Vec::new(),
         }
@@ -298,6 +311,20 @@ impl Item {
             (Kind::Arrow { a, .. }, Grip::End) => Kind::Arrow { a: *a, b: if square { constrain_line(*a, p) } else { p } },
             (Kind::Line { b, .. }, Grip::Start) => Kind::Line { a: if square { constrain_line(*b, p) } else { p }, b: *b },
             (Kind::Line { a, .. }, Grip::End) => Kind::Line { a: *a, b: if square { constrain_line(*a, p) } else { p } },
+            (Kind::Number { n, arrow: Some(tip), label, label_ext, .. }, Grip::Start) => Kind::Number {
+                at: if square { constrain_line(*tip, p) } else { p },
+                n: *n,
+                arrow: Some(*tip),
+                label: label.clone(),
+                label_ext: *label_ext,
+            },
+            (Kind::Number { at, n, arrow: Some(_), label, label_ext }, Grip::End) => Kind::Number {
+                at: *at,
+                n: *n,
+                arrow: Some(if square { constrain_line(*at, p) } else { p }),
+                label: label.clone(),
+                label_ext: *label_ext,
+            },
             (Kind::Rect(r), Grip::Edge(h)) => Kind::Rect(resize_rect(*r, h, p, square)),
             (Kind::Ellipse(r), Grip::Edge(h)) => Kind::Ellipse(resize_rect(*r, h, p, square)),
             (Kind::Spotlight(r), Grip::Edge(h)) => Kind::Spotlight(resize_rect(*r, h, p, square)),
@@ -404,7 +431,7 @@ pub fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
     let mut steps: Vec<(u32, PtF, f32, Color, Option<FRect>)> = items
         .iter()
         .filter_map(|it| match &it.kind {
-            Kind::Number { at, n, label, label_ext } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, *label_ext, false))),
+            Kind::Number { at, n, label, label_ext, .. } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, *label_ext, false))),
             _ => None,
         })
         .collect();
@@ -1045,7 +1072,7 @@ mod tests {
         d.tool = Tool::Number;
         for k in 1..=3 {
             assert_eq!(d.next_number(), k);
-            let it = d.new_item(Kind::Number { at: (150. + 40. * k as f32, 150.), n: k, label: String::new(), label_ext: (0.0, 0.0) });
+            let it = d.new_item(Kind::Number { at: (150. + 40. * k as f32, 150.), n: k, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
             d.add(it);
         }
         d.selected = Some(d.items[1].id);
@@ -1182,8 +1209,32 @@ mod tests {
         assert!((b.1).abs() < 1e-3, "Shift: a step of 45 degrees, here the horizontal");
         let r = Item { id: 2, kind: Kind::Rect(FRect { l: 0., t: 0., r: 10., b: 10. }), color: Color(0, 0, 0), width: 3. };
         assert_eq!(r.grips().len(), 8);
-        let t = Item { id: 3, kind: Kind::Number { at: (0., 0.), n: 1, label: String::new(), label_ext: (0.0, 0.0) }, color: Color(0, 0, 0), width: 3. };
+        let t = Item { id: 3, kind: Kind::Number { at: (0., 0.), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, color: Color(0, 0, 0), width: 3. };
         assert!(t.grips().is_empty());
+    }
+
+    #[test]
+    fn a_numbered_marker_with_arrow_hits_moves_and_drags_its_grips() {
+        let it = Item { id: 1, kind: Kind::Number { at: (100., 100.), n: 1, arrow: Some((200., 100.)), label: String::new(), label_ext: (0.0, 0.0) }, color: Color(255, 0, 0), width: 15. };
+        // hit on disc and on shaft, miss far away
+        assert!(it.hit((100., 100.), 4.0));
+        assert!(it.hit((160., 101.), 4.0), "hit on arrow shaft");
+        assert!(!it.hit((160., 130.), 4.0), "miss off shaft");
+        // bounds include both disc and arrow tip
+        let b = it.bounds();
+        assert!(b.l <= 85.0 && b.r >= 200.0);
+        // move translates both disc and tip
+        let m = it.moved((10., -20.));
+        assert_eq!(m.kind, Kind::Number { at: (110., 80.), n: 1, arrow: Some((210., 80.)), label: String::new(), label_ext: (0.0, 0.0) });
+        // grips: Start at disc, End at tip
+        assert_eq!(it.grips(), vec![(Grip::Start, (100., 100.)), (Grip::End, (200., 100.))]);
+        // dragging Start moves `at`, dragging End moves `tip` (with Shift constraining to 45 deg)
+        let s = it.with_grip(Grip::Start, (100., 150.), false);
+        assert_eq!(s.kind, Kind::Number { at: (100., 150.), n: 1, arrow: Some((200., 100.)), label: String::new(), label_ext: (0.0, 0.0) });
+        let e = it.with_grip(Grip::End, (200., 108.), true);
+        let Kind::Number { at, arrow: Some(tip), .. } = e.kind else { panic!() };
+        assert_eq!(at, (100., 100.));
+        assert!((tip.1 - 100.).abs() < 1e-3, "Shift snaps to horizontal: {tip:?}");
     }
 
     #[test]
@@ -1198,7 +1249,7 @@ mod tests {
     fn step_number_label_editing_keeps_marker_on_clear_ignores_newlines_and_undoes() {
         let mut d = doc();
         d.tool = Tool::Number;
-        let it = d.new_item(Kind::Number { at: (200., 200.), n: 1, label: String::new(), label_ext: (0.0, 0.0) });
+        let it = d.new_item(Kind::Number { at: (200., 200.), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
         let id = d.add(it);
         assert!(step_label_pill((200., 200.), 15.0, "", (0.0, 0.0), false).is_none());
         assert!(step_label_pill((200., 200.), 15.0, "", (0.0, 0.0), true).is_some());
@@ -1256,7 +1307,7 @@ mod tests {
 
     #[test]
     fn step_connectors_sort_by_number_trim_to_edges_and_skip_overlapping() {
-        let mk = |id, at, n, width, color| Item { id, kind: Kind::Number { at, n, label: String::new(), label_ext: (0.0, 0.0) }, color, width };
+        let mk = |id, at, n, width, color| Item { id, kind: Kind::Number { at, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, color, width };
         // fewer than 2 steps -> empty
         assert!(step_connectors(&[]).is_empty());
         assert!(step_connectors(&[mk(1, (10.0, 10.0), 1, 15.0, Color(255, 0, 0))]).is_empty());
@@ -1289,8 +1340,8 @@ mod tests {
 
     #[test]
     fn a_step_connector_stops_at_a_labeled_markers_pill() {
-        let labeled = Kind::Number { at: (100.0, 100.0), n: 1, label: "Open".into(), label_ext: (40.0, 16.0) };
-        let plain = Kind::Number { at: (300.0, 100.0), n: 2, label: String::new(), label_ext: (0.0, 0.0) };
+        let labeled = Kind::Number { at: (100.0, 100.0), n: 1, arrow: None, label: "Open".into(), label_ext: (40.0, 16.0) };
+        let plain = Kind::Number { at: (300.0, 100.0), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) };
         let mk = |id, kind| Item { id, kind, color: Color(255, 0, 0), width: 15.0 };
         let pill = step_label_pill((100.0, 100.0), 15.0, "Open", (40.0, 16.0), false).unwrap();
         let conns = step_connectors(&[mk(1, labeled), mk(2, plain)]);

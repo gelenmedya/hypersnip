@@ -105,9 +105,8 @@ impl Gesture {
             }
             Tool::Number => {
                 let n = d.next_number();
-                let it = d.new_item(Kind::Number { at: p, n, label: String::new(), label_ext: (0.0, 0.0) });
-                d.add(it);
-                self.drag = Drag::Idle;
+                d.draft = Some(d.new_item(Kind::Number { at: p, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }));
+                self.drag = Drag::Draw { start: p };
             }
             Tool::Picker => self.drag = Drag::Pick,
             Tool::Crop => {
@@ -149,6 +148,10 @@ impl Gesture {
                         } else if v.last().is_none_or(|l| dist(*l, p) >= unit) {
                             v.push(p);
                         }
+                    }
+                    Kind::Number { at, arrow, .. } => {
+                        let target = if shift { constrain_line(start, p) } else { p };
+                        *arrow = if dist(*at, target) >= draft.width + CLICK_PX * unit { Some(target) } else { None };
                     }
                     _ => {}
                 }
@@ -423,10 +426,42 @@ mod tests {
         for k in 0..3 {
             let x = 150. + 60. * k as f32;
             g.press(&mut d, (x, 200.), false);
-            g.released(&mut d, (x, 200.), false);
+            assert_eq!(g.released(&mut d, (x, 200.), false), Done::Changed);
         }
-        let ns: Vec<u32> = d.items.iter().filter_map(|i| if let Kind::Number { n, .. } = i.kind { Some(n) } else { None }).collect();
+        let ns: Vec<u32> = d.items.iter().filter_map(|i| if let Kind::Number { n, arrow, .. } = i.kind { assert_eq!(arrow, None); Some(n) } else { None }).collect();
         assert_eq!(ns, vec![1, 2, 3]);
+        // undo restores next_number
+        assert!(d.undo());
+        assert_eq!(d.next_number(), 3);
+    }
+
+    #[test]
+    fn dragging_a_number_adds_an_arrow_shift_constrains_and_pulling_back_or_aborting_cancels() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Number;
+        // drag places circle with arrow; Shift constrains to 45 deg
+        assert_eq!(drag(&mut g, &mut d, (150., 200.), (260., 208.), true), Done::Changed);
+        let Kind::Number { at, n, arrow: Some(tip), .. } = d.items[0].kind else { panic!("expected arrow") };
+        assert_eq!((at, n), ((150., 200.), 1));
+        assert!((tip.1 - 200.).abs() < 1e-3, "Shift snaps to horizontal: {tip:?}");
+
+        // dragging out then back inside the circle cancels the arrow
+        g.press(&mut d, (200., 250.), false);
+        g.moved(&mut d, (320., 250.), false);
+        assert!(matches!(d.draft.as_ref().map(|i| &i.kind), Some(Kind::Number { arrow: Some(_), .. })));
+        g.moved(&mut d, (204., 250.), false);
+        assert!(matches!(d.draft.as_ref().map(|i| &i.kind), Some(Kind::Number { arrow: None, .. })));
+        assert_eq!(g.released(&mut d, (204., 250.), false), Done::Changed);
+        assert_eq!(d.items[1].kind, Kind::Number { at: (200., 250.), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+
+        // Escape/abort during drag does not increment next_number
+        assert_eq!(d.next_number(), 3);
+        g.press(&mut d, (300., 250.), false);
+        g.moved(&mut d, (380., 250.), false);
+        g.abort(&mut d);
+        assert!(d.draft.is_none());
+        assert_eq!(d.items.len(), 2);
+        assert_eq!(d.next_number(), 3);
     }
 
     #[test]

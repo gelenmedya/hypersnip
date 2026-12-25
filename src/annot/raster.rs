@@ -136,9 +136,32 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
             }
             Kind::Pencil(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
             Kind::Marker(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width * MARKER_FACTOR, &paint(it.color, MARKER_ALPHA, true)),
-            Kind::Number { at, n, label, label_ext } => {
+            Kind::Number { at, n, arrow, label, label_ext } => {
                 let c = local(*at);
                 let pill = model::step_label_pill(*at, it.width, label, *label_ext, false);
+                if let Some(tip) = arrow
+                    && ((tip.0 - at.0).powi(2) + (tip.1 - at.1).powi(2)).sqrt() > it.width
+                {
+                    let tip = local(*tip);
+                    let aw = model::number_arrow_width(it.width);
+                    let shape = model::arrow_shape(c, tip, aw);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(c.0, c.1);
+                    pb.line_to(shape.shaft_end.0, shape.shaft_end.1);
+                    if let Some(path) = pb.finish() {
+                        pm.stroke_path(&path, &paint(it.color, 1.0, true), &stroke(aw, LineCap::Round, LineJoin::Round), Transform::identity(), None);
+                    }
+                    let mut hb = PathBuilder::new();
+                    hb.move_to(shape.tip.0, shape.tip.1);
+                    hb.line_to(shape.left.0, shape.left.1);
+                    hb.line_to(shape.right.0, shape.right.1);
+                    hb.close();
+                    if let Some(path) = hb.finish() {
+                        let p = paint(it.color, 1.0, true);
+                        pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                        pm.stroke_path(&path, &p, &stroke(aw * 0.5, LineCap::Round, LineJoin::Round), Transform::identity(), None);
+                    }
+                }
                 let mut pb = PathBuilder::new();
                 if let Some(pill) = pill {
                     let pr = local_rect(&pill);
@@ -345,13 +368,33 @@ mod tests {
     fn a_numbered_marker_is_a_disc_with_its_digit_in_the_contrasting_colour() {
         let mut d = doc();
         d.color = Color(0xE5, 0x48, 0x4D);
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 7, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 7, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         assert_eq!(at(&f, 100 - 17, 100), [0x4D, 0x48, 0xE5], "the disc's own colour near its edge");
         assert_eq!(at(&f, 100 + 40, 100), [255, 255, 255], "outside the disc");
         // the digit: some pixel inside the disc is white (the digit's colour on this red)
         let white = (80..120).flat_map(|y| (88..112).map(move |x| (x, y))).filter(|&(x, y)| at(&f, x, y) == [255, 255, 255]).count();
+        assert!(white > 5, "the digit has {white} white pixels");
+    }
+
+    #[test]
+    fn a_numbered_marker_with_arrow_paints_shaft_and_head_and_keeps_disc_intact() {
+        let mut d = doc();
+        d.color = Color(0xE5, 0x48, 0x4D);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (60.0, 100.0), n: 2, arrow: Some((170.0, 100.0)), label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let mut f = flat(200, 200, [255, 255, 255]);
+        render(&mut f, (0, 0), &[it], false);
+        let red = [0x4D, 0x48, 0xE5];
+        // shaft pixel outside the disc
+        assert_eq!(at(&f, 115, 100), red, "arrow shaft is painted");
+        // arrowhead is wider than the shaft just behind the tip
+        let head_col = (80..120).filter(|&y| at(&f, 160, y) == red).count();
+        let shaft_col = (80..120).filter(|&y| at(&f, 115, y) == red).count();
+        assert!(head_col > shaft_col, "arrowhead ({head_col} px) is wider than shaft ({shaft_col} px)");
+        // disc and contrasting digit remain intact
+        assert_eq!(at(&f, 60 - 17, 100), red);
+        let white = (80..120).flat_map(|y| (48..72).map(move |x| (x, y))).filter(|&(x, y)| at(&f, x, y) == [255, 255, 255]).count();
         assert!(white > 5, "the digit has {white} white pixels");
     }
 
@@ -406,7 +449,7 @@ mod tests {
         let label = "Open".to_string();
         let r = 16.0;
         let ext = model::text_extent(&label, model::step_label_font(r));
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, label: label.clone(), label_ext: ext }, r);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, arrow: None, label: label.clone(), label_ext: ext }, r);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         // inside the pill to the right of the disc: red fill
@@ -425,8 +468,8 @@ mod tests {
     fn step_connectors_paint_between_steps_only_when_enabled() {
         let mut d = doc();
         d.color = Color(255, 0, 0);
-        let s1 = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 1, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
-        let s2 = item(&mut d, Tool::Number, Kind::Number { at: (160.0, 100.0), n: 2, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
+        let s1 = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
+        let s2 = item(&mut d, Tool::Number, Kind::Number { at: (160.0, 100.0), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
         let items = [s1, s2];
 
         let mut f_off = flat(200, 200, [255, 255, 255]);

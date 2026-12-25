@@ -169,7 +169,7 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                         .child(shown),
                 );
             }
-            Kind::Number { at, n, label, label_ext } => {
+            Kind::Number { at, n, label, label_ext, .. } => {
                 let editing = doc.editing == Some(it.id);
                 let c = lp(&m, *at);
                 let r = it.width / s;
@@ -334,7 +334,21 @@ fn paint_item(it: &Item, m: &Monitor, s: f32, patched: bool, editing: bool, acce
         }
         Kind::Pencil(v) => freehand(window, m, v, w, col),
         Kind::Marker(v) => freehand(window, m, v, w * MARKER_FACTOR, hsla_of(it.color, MARKER_ALPHA)),
-        Kind::Number { at, label, label_ext, .. } => {
+        Kind::Number { at, arrow, label, label_ext, .. } => {
+            if let Some(tip) = arrow
+                && ((tip.0 - at.0).powi(2) + (tip.1 - at.1).powi(2)).sqrt() > it.width
+            {
+                let aw = model::number_arrow_width(it.width);
+                let shape = model::arrow_shape(*at, *tip, aw);
+                if let Some(p) = path_of(&[lp(m, *at), lp(m, shape.shaft_end)], false, aw / s) {
+                    window.paint_path(p, col);
+                }
+                let mut pb = PathBuilder::fill();
+                pb.add_polygon(&[lp(m, shape.tip), lp(m, shape.left), lp(m, shape.right)], true);
+                if let Ok(p) = pb.build() {
+                    window.paint_path(p, col);
+                }
+            }
             let r = px(it.width / s);
             if let Some(pill) = model::step_label_pill(*at, it.width, label, *label_ext, editing) {
                 window.paint_quad(fill(lrect(m, pill), col).corner_radii(r));
