@@ -6,7 +6,7 @@ A screen snip tool for Windows, written in Rust with GPUI: a [rustyfiles](https:
 installed from rustyfiles' Settings › Add-ons.
 
 **Experimental.** It grows from rustyfiles' built-in snip; pinning, history, text recognition and scrolling capture
-are planned. Short GIF clips are in (below); longer recordings with sound and video files are planned as a separate add-on. Please report what goes wrong in the [issues](https://github.com/gelenmedya/hypersnip/issues).
+are planned. It can already record short GIF clips (described below); longer recordings with sound and video files are planned as a separate add-on. Please report what goes wrong in the [issues](https://github.com/gelenmedya/hypersnip/issues).
 
 * `hypersnip.exe` opens its Settings window and ends when the window closes. There is no tray icon. With a hotkey set it stays
   running with no window, to hold the hotkey ("Start with Windows" starts it hidden at sign-in, with `--resident`); clear the
