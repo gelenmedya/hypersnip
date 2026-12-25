@@ -89,6 +89,8 @@ static WORKING: AtomicUsize = AtomicUsize::new(0);
 static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// The process has no hotkey to hold and no window left (the settings were closed): it ends when the snip in hand is over.
 static END_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
+/// A process that was only a snip shows the settings window itself, and ends when it is closed (`settings_here`).
+static SETTINGS_HERE: AtomicBool = AtomicBool::new(false);
 /// Snips that wait out their delay (a timer is not a window or a thread, and must not be ended under).
 static DELAYED: AtomicUsize = AtomicUsize::new(0);
 /// Pinned screenshot windows currently open on the desktop.
@@ -1077,36 +1079,32 @@ pub fn cancel(cx: &mut App) {
     }
 }
 
-/// The toolbar's settings button: the snip goes and hypersnip's settings window comes. A new start of the program does it: it shows
-/// the settings in the hypersnip that holds the hotkey (the single-instance pipe passes it on), or in a process of its own when this
-/// one is a `--snip` that ends with the snip. The language and theme this process was given go with it.
+/// The toolbar's settings button: the snip goes and hypersnip's settings window comes, in this process.
+///
+/// It used to start the program again for them, but a `--snip` process (rustyfiles' Win+Shift+S when hypersnip has no hotkey of its
+/// own) holds the single-instance pipe: the new start handed its "show the settings" to it and ended, and this process, not resident,
+/// ignored it and ended with the snip. The button did nothing (Discord, 2026-12-24; the owner, 2026-12-25).
 pub(crate) fn open_settings(cx: &mut App) {
-    cancel(cx);
-    let args = carried_args(std::env::args().skip(1));
-    let Ok(exe) = std::env::current_exe() else { return };
-    std::thread::spawn(move || {
-        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
-            log::warn!("snip: the settings could not be opened: {e}");
-        }
-    });
+    if STANDALONE.load(Ordering::Relaxed) {
+        settings_here(cx);
+    } else {
+        cancel(cx);
+        crate::settings_view::open(cx);
+    }
 }
 
-/// `--lang` and `--theme` with their values, out of this process's arguments (the rest is not for a settings start).
-fn carried_args(args: impl Iterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut it = args.peekable();
-    while let Some(a) = it.next() {
-        let name = a.split('=').next().unwrap_or_default();
-        if name == "--lang" || name == "--theme" {
-            if a.contains('=') {
-                out.push(a);
-            } else if let Some(v) = it.next_if(|v| !v.starts_with("--")) {
-                out.push(a);
-                out.push(v);
-            }
-        }
-    }
-    out
+/// A process that is only a snip (or a snip opened again) shows the settings window instead of ending: it ends when the window is
+/// closed (`settings_closed`). A hotkey set there is held by the next resident start (sign-in, or hypersnip started from Start).
+pub(crate) fn settings_here(cx: &mut App) {
+    STANDALONE.store(false, Ordering::Relaxed);
+    SETTINGS_HERE.store(true, Ordering::Relaxed);
+    cancel(cx);
+    crate::settings_view::open(cx);
+}
+
+/// Whether this process only shows the settings window for a snip (see [`settings_here`]).
+pub(crate) fn only_settings() -> bool {
+    SETTINGS_HERE.load(Ordering::Relaxed)
 }
 
 /// The typeface the snip's windows write in: the one rustyfiles' look chose (applied to the component theme).
@@ -1457,14 +1455,7 @@ pub(crate) fn ocr_closed(view: EntityId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
-    use super::{WindowBackgroundAppearance, carried_args, hidden_popup};
-
-    #[test]
-    fn the_settings_start_takes_only_the_language_and_the_theme() {
-        let a = |v: &[&str]| carried_args(v.iter().map(|s| s.to_string()));
-        assert_eq!(a(&["--snip", "--lang", "tr", "--theme=black", "--delay", "5"]), ["--lang", "tr", "--theme=black"]);
-        assert!(a(&["--snip", "--lang", "--resident"]).is_empty(), "a missing value takes nothing");
-    }
+    use super::{WindowBackgroundAppearance, hidden_popup};
 
     #[test]
     fn the_overlay_windows_are_made_hidden_and_never_take_the_focus() {

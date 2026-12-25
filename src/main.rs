@@ -91,7 +91,9 @@ fn main() {
                         Signal::Snip => shot::start(cx),
                         Signal::Open(id) => shot::revisit(id, cx),
                         Signal::Show if resident => settings_view::open(cx),
-                        Signal::Show | Signal::Nothing => {}
+                        // (hypersnip started from Start while a snip of rustyfiles' Win+Shift+S holds the pipe: this one shows them)
+                        Signal::Show => shot::settings_here(cx),
+                        Signal::Nothing => {}
                     });
                 }
             })
@@ -174,6 +176,10 @@ pub fn hotkey_changed(cx: &mut App) {
 
 /// The settings window was closed: with a hotkey the process stays to hold it, without one it ends.
 pub fn settings_closed(cx: &mut App) {
+    if shot::only_settings() {
+        cx.quit();
+        return;
+    }
     let none = cx.global::<settings::Settings>().hotkey.is_empty();
     shot::end_when_idle(none, cx);
 }
