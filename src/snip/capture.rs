@@ -11,7 +11,7 @@
 //! by freezing affinity HyperGlass windows and lifting `WDA_EXCLUDEFROMCAPTURE` across the `BitBlt` grab), and a protected video surface
 //! is black.
 //!
-//! EXCEPT WITH HDR ON. GDI's picture of an HDR monitor is blown out (`tone.rs`), so such a monitor is taken by a short capture session
+//! EXCEPT WITH HDR ON. GDI's picture of an HDR monitor is blown out in places (`tone.rs`), so such a monitor is taken by a short capture session
 //! (`hdr.rs`), device and first-frame wait included; the `BitBlt` is what is left when that fails.
 //!
 //! NEEDS A PER-MONITOR-DPI-AWARE PROCESS (the app is; a probe calls `desktop::monitors::make_process_per_monitor_aware` first): in an
@@ -116,7 +116,7 @@ pub fn capture_screen() -> Result<(Shot, Vec<Monitor>, Duration), String> {
     }
     let mut shot = Shot::default();
     let mut err = None;
-    let blown_out = |e: &String| log::warn!("snip: the HDR picture of a monitor failed, its colours will be blown out: {e}");
+    let blown_out = |e: &String| log::warn!("snip: the HDR picture of a monitor failed, its colours may be blown out: {e}");
     // (made ready before the reveal, which rustyfiles ends by itself after half a second)
     let with_hdr: Vec<_> = hdr::monitors().into_iter().filter_map(|h| Some((h.rect, hdr::Session::open(&h, h.rect).inspect_err(blown_out).ok()?))).collect();
     let mut lights = Vec::new();

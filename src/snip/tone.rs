@@ -1,9 +1,9 @@
 //! From an HDR monitor's picture to the 8-bit sRGB one a snip is, pure.
 //!
 //! Windows composes an HDR desktop in scRGB: linear light with the sRGB primaries, half floats, 1.0 = 80 nits. "SDR content brightness"
-//! puts the white of ordinary windows above that (2.5 at 200 nits), and the 8-bit picture GDI gives of such a desktop cuts everything
-//! over 1.0 off, which is why it is blown out. Here the light is divided by that white first, so an ordinary window gets back exactly the
-//! sRGB values its program drew.
+//! puts the white of ordinary windows above that (2.5 at 200 nits). GDI's 8-bit picture does not take that into account for everything
+//! on the screen: a plain GDI window comes out right, but an HDR game beside it is cut off at 1.0 and blown out. Here all the light is
+//! divided by that white first, so an ordinary window gets back exactly the sRGB values its program drew.
 //!
 //! HIGHLIGHTS. An HDR video or game is brighter than that white in places, and cut off there it loses what is in them. A region with
 //! such pixels in it is drawn a second time when it is cut (`roll_off`): its bright end is pressed together so that its brightest pixel
