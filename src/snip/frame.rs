@@ -2,6 +2,7 @@
 //! region out of it. Everything is BGRA, top row first, tightly packed, alpha 255: the order Windows gives screen pixels in and the
 //! order the toolkit uploads textures in, so the overlay can show a frame without converting it.
 
+use super::tone::Linear;
 use crate::rect::Rect;
 
 /// One monitor's picture, at the monitor's own physical size.
@@ -41,6 +42,8 @@ impl Frame {
 #[derive(Clone, Debug, Default)]
 pub struct Shot {
     pub parts: Vec<(Rect, Frame)>,
+    /// The same monitors in light values, only those with HDR highlights on them.
+    pub lights: Vec<(Rect, Linear)>,
 }
 
 /// One monitor's picture borrowed from wherever it lives (the app keeps the pixels inside the textures it shows, and cuts from there:
@@ -52,6 +55,8 @@ pub struct Part<'a> {
     pub height: u32,
     /// `width * height * 4` bytes, B G R A, top row first.
     pub bgra: &'a [u8],
+    /// The same picture in light values, when it has HDR highlights.
+    pub light: Option<&'a Linear>,
 }
 
 impl Part<'_> {
@@ -66,7 +71,8 @@ impl Part<'_> {
 
 /// The copy of `region` (virtual-screen pixels) as one picture. Where the region lies over a monitor its pixels are copied as they are;
 /// where it lies over no monitor (the virtual screen is the monitors' bounding box and two monitors of different heights leave a corner
-/// empty) the picture is opaque black. `None` for an empty region or a part that is not the size of its rectangle.
+/// empty) the picture is opaque black. HDR highlights in the region are rolled off (`tone.rs`). `None` for an empty
+/// region or a part that is not the size of its rectangle.
 pub fn crop_parts(parts: &[Part<'_>], region: Rect) -> Option<Frame> {
     if region.is_empty() || parts.iter().any(|p| !p.is_consistent()) {
         return None;
@@ -84,6 +90,10 @@ pub fn crop_parts(parts: &[Part<'_>], region: Rect) -> Option<Frame> {
             let dst = ((y - region.top) as usize * w + (cut.left - region.left) as usize) * 4;
             out.bgra[dst..dst + run].copy_from_slice(&p.bgra[src..src + run]);
         }
+        if let Some(light) = p.light {
+            let own = Rect::new(cut.left - p.rect.left, cut.top - p.rect.top, cut.right - p.rect.left, cut.bottom - p.rect.top);
+            light.roll_off(own, &mut out, (cut.left - region.left, cut.top - region.top));
+        }
     }
     Some(out)
 }
@@ -92,7 +102,7 @@ impl Shot {
     /// [`crop_parts`] over the frames of this capture.
     #[cfg(test)]
     pub fn crop(&self, region: Rect) -> Option<Frame> {
-        let parts: Vec<Part<'_>> = self.parts.iter().map(|(rect, f)| Part { rect: *rect, width: f.width, height: f.height, bgra: &f.bgra }).collect();
+        let parts: Vec<Part<'_>> = self.parts.iter().map(|(rect, f)| Part { rect: *rect, width: f.width, height: f.height, bgra: &f.bgra, light: None }).collect();
         crop_parts(&parts, region)
     }
 }
@@ -114,7 +124,7 @@ mod tests {
 
     fn two() -> Shot {
         // a 200x100 primary and a 120x300 monitor left of it and higher, like the portrait one in the geometry tests but small
-        Shot { parts: vec![(Rect::new(0, 0, 200, 100), marked(200, 100, 1)), (Rect::new(-120, -50, 0, 250), marked(120, 300, 2))] }
+        Shot { parts: vec![(Rect::new(0, 0, 200, 100), marked(200, 100, 1)), (Rect::new(-120, -50, 0, 250), marked(120, 300, 2))], lights: vec![] }
     }
 
     #[test]
@@ -154,10 +164,24 @@ mod tests {
     fn a_region_the_picture_cannot_fill_is_refused() {
         let s = two();
         assert_eq!(s.crop(Rect::new(5, 5, 5, 50)), None, "empty");
-        let broken = Shot { parts: vec![(Rect::new(0, 0, 10, 10), marked(9, 10, 0))] };
+        let broken = Shot { parts: vec![(Rect::new(0, 0, 10, 10), marked(9, 10, 0))], lights: vec![] };
         assert_eq!(broken.crop(Rect::new(0, 0, 5, 5)), None, "a frame that is not the size of its rectangle");
-        let short = Shot { parts: vec![(Rect::new(0, 0, 2, 2), Frame { width: 2, height: 2, bgra: vec![0; 15] })] };
+        let short = Shot { parts: vec![(Rect::new(0, 0, 2, 2), Frame { width: 2, height: 2, bgra: vec![0; 15] })], lights: vec![] };
         assert_eq!(short.crop(Rect::new(0, 0, 1, 1)), None);
+    }
+
+    #[test]
+    fn highlights_are_rolled_off_in_the_place_they_have_in_the_cut() {
+        // a 10 x 10 monitor at (-10, 5), black but for its pixel (4, 3), which is four times white
+        let mut rgba = vec![0u16; 400];
+        rgba[(3 * 10 + 4) * 4..][..3].copy_from_slice(&[0x4400, 0x3800, 0x3800]);
+        let light = Linear { width: 10, height: 10, white: 1.0, rgba };
+        let bgra = light.to_bgra(&super::super::tone::Table::new(1.0));
+        let part = Part { rect: Rect::new(-10, 5, 0, 15), width: 10, height: 10, bgra: &bgra, light: Some(&light) };
+        let f = crop_parts(&[part], Rect::new(-8, 7, 4, 17)).unwrap();
+        assert_eq!(f.pixel(2, 1)[2], 255);
+        assert!(f.pixel(2, 1)[1] < bgra[(3 * 10 + 4) * 4 + 1], "pressed down with the red");
+        assert_eq!(f.bgra.as_chunks::<4>().0.iter().filter(|p| **p != [0, 0, 0, 255]).count(), 1);
     }
 
     #[test]
