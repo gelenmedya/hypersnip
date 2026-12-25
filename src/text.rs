@@ -293,6 +293,18 @@ pub fn ocr_tip() -> &'static str {
 pub fn close_tip() -> &'static str {
     t!("Close (Esc)")
 }
+pub fn number_prev() -> &'static str {
+    t!("Previous step")
+}
+pub fn number_next() -> &'static str {
+    t!("Next step")
+}
+pub fn number_reset() -> &'static str {
+    t!("Reset step counter to 1")
+}
+pub fn number_style() -> &'static str {
+    t!("Switch between numbers and letters")
+}
 
 // The OCR preview window
 pub fn ocr_title() -> &'static str {

@@ -105,7 +105,7 @@ impl Gesture {
             }
             Tool::Number => {
                 let n = d.next_number();
-                let it = d.new_item(Kind::Number { at: p, n, label: String::new(), label_ext: (0.0, 0.0) });
+                let it = d.new_item(Kind::Number { at: p, n, style: d.number_style, label: String::new(), label_ext: (0.0, 0.0) });
                 d.add(it);
                 self.drag = Drag::Idle;
             }
@@ -427,6 +427,17 @@ mod tests {
         }
         let ns: Vec<u32> = d.items.iter().filter_map(|i| if let Kind::Number { n, .. } = i.kind { Some(n) } else { None }).collect();
         assert_eq!(ns, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_number_tool_uses_the_active_style() {
+        use crate::annot::model::NumberStyle;
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Number;
+        d.set_number_style(NumberStyle::Letters);
+        g.press(&mut d, (180., 200.), false);
+        g.released(&mut d, (180., 200.), false);
+        assert_eq!(d.items[0].kind, Kind::Number { at: (180., 200.), n: 1, style: NumberStyle::Letters, label: String::new(), label_ext: (0.0, 0.0) });
     }
 
     #[test]

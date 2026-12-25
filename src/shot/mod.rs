@@ -658,6 +658,9 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
         Step::Colour(c) => annot_do(BarAction::Colour(c), cx),
         Step::Size(ix) => annot_do(BarAction::Size(ix), cx),
         Step::Censor(m) => annot_do(BarAction::Censor(m), cx),
+        Step::NumberDelta(delta) => annot_do(BarAction::NumberStep(delta), cx),
+        Step::NumberReset => annot_do(BarAction::NumberReset, cx),
+        Step::NumberStyle(style) => annot_do(BarAction::NumberStyle(style), cx),
         Step::ConnectSteps(on) => {
             state.update(cx, |s, cx| {
                 if let Some(a) = s.annot.as_mut() {
@@ -946,6 +949,33 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
                     a.doc.finish_edit();
                     a.doc.tool = Tool::Censor;
                     a.doc.set_censor_mode(m);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::NumberStep(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_number_next(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::NumberReset => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.reset_number();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::NumberStyle(style) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.set_number_style(style);
                 }
                 cx.notify();
             });

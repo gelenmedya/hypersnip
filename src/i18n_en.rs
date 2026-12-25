@@ -42,6 +42,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Pin to the screen", "Pin to the screen"),
     ("Recognize text (OCR)", "Recognize text (OCR)"),
     ("Close (Esc)", "Close (Esc)"),
+    ("Previous step", "Previous step"),
+    ("Next step", "Next step"),
+    ("Reset step counter to 1", "Reset step counter to 1"),
+    ("Switch between numbers and letters", "Switch between numbers and letters"),
     // the OCR preview window
     ("Recognized text", "Recognized text"),
     ("Recognizing text…", "Recognizing text…"),

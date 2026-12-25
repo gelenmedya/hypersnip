@@ -169,10 +169,12 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                         .child(shown),
                 );
             }
-            Kind::Number { at, n, label, label_ext } => {
+            Kind::Number { at, n, style, label, label_ext } => {
                 let editing = doc.editing == Some(it.id);
                 let c = lp(&m, *at);
                 let r = it.width / s;
+                let num_text = model::format_step(*n, *style);
+                let scale = if num_text.len() >= 2 { 0.92 } else { 1.15 };
                 inner = inner.child(
                     div()
                         .absolute()
@@ -184,9 +186,9 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                         .justify_center()
                         .font_family(FAMILY)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(r * 1.15))
+                        .text_size(px(r * scale))
                         .text_color(hsla_of(it.color.contrast(), 1.0))
-                        .child(n.to_string()),
+                        .child(num_text),
                 );
                 if model::step_label_pill(*at, it.width, label, *label_ext, editing).is_some() {
                     let lx = lp(&m, (at.0 + it.width + it.width * 0.35, at.1)).x;

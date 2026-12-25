@@ -222,6 +222,30 @@
   "en": "Close (Esc)"
  },
  {
+  "id": "d38511ba",
+  "key": "Previous step",
+  "tr": "Previous step",
+  "en": "Previous step"
+ },
+ {
+  "id": "ab2acdfa",
+  "key": "Next step",
+  "tr": "Next step",
+  "en": "Next step"
+ },
+ {
+  "id": "da45a75c",
+  "key": "Reset step counter to 1",
+  "tr": "Reset step counter to 1",
+  "en": "Reset step counter to 1"
+ },
+ {
+  "id": "02d973ef",
+  "key": "Switch between numbers and letters",
+  "tr": "Switch between numbers and letters",
+  "en": "Switch between numbers and letters"
+ },
+ {
   "id": "02a8ae50",
   "key": "Recognized text",
   "tr": "Recognized text",

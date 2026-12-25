@@ -11,7 +11,7 @@ use gpui_kit::*;
 use super::State;
 use super::annotate::hsla_of;
 use super::bar::{self, Colors, PopupGlass};
-use crate::annot::model::{CensorMode, Color, STANDARD, Tool};
+use crate::annot::model::{CensorMode, Color, NumberStyle, STANDARD, Tool, format_step};
 use crate::text;
 
 /// What a button of the bar does.
@@ -21,6 +21,9 @@ pub enum BarAction {
     Colour(Color),
     Size(usize),
     Censor(CensorMode),
+    NumberStep(i32),
+    NumberReset,
+    NumberStyle(NumberStyle),
     ToggleConnectSteps,
     Undo,
     Redo,
@@ -137,11 +140,22 @@ impl Render for AnnotBarView {
         let (look, surface) = bar::look_of(cx);
         let c = Colors::of(&look);
         let fill = self.popup.fill(&look, surface);
-        let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo) = {
+        let (tool, color, custom, size, censor_mode, number_next, number_style, connect_steps, can_undo, can_redo) = {
             let st = self.state.read(cx);
             match st.annot.as_ref() {
-                Some(a) => (a.doc.tool, a.doc.color, a.doc.custom, a.doc.size, a.doc.censor, a.doc.connect_steps, a.doc.can_undo(), a.doc.can_redo()),
-                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, false, false, false),
+                Some(a) => (
+                    a.doc.tool,
+                    a.doc.color,
+                    a.doc.custom,
+                    a.doc.size,
+                    a.doc.censor,
+                    a.doc.next_number(),
+                    a.doc.number_style,
+                    a.doc.connect_steps,
+                    a.doc.can_undo(),
+                    a.doc.can_redo(),
+                ),
+                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, 1, NumberStyle::Digits, false, false, false),
             }
         };
         let accent_rgb = {
@@ -160,7 +174,55 @@ impl Render for AnnotBarView {
             }
         }
         if tool == Tool::Number {
-            tools = tools.child(sep(&c)).child(icon_button("annot-connect-steps", IconName::ArrowUpRight, text::number_connect_tip().into(), connect_steps, true, &c, BarAction::ToggleConnectSteps, cx));
+            let can_dec = number_next > 1;
+            let (hover, pressed) = (c.hover, c.pressed);
+            let next_style = match number_style {
+                NumberStyle::Digits => NumberStyle::Letters,
+                NumberStyle::Letters => NumberStyle::Digits,
+            };
+            let style_label = match number_style {
+                NumberStyle::Digits => "123",
+                NumberStyle::Letters => "ABC",
+            };
+            let step_label = format_step(number_next, number_style);
+            tools = tools
+                .child(sep(&c))
+                .child(icon_button("annot-num-prev", IconName::Minus, text::number_prev().into(), false, can_dec, &c, BarAction::NumberStep(-1), cx))
+                .child(
+                    h_flex()
+                        .id("annot-num-reset")
+                        .min_w(px(28.))
+                        .h(px(32.))
+                        .px(px(6.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(can_dec, |d| d.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(text::number_reset()).build(w, cx))
+                        .child(step_label)
+                        .when(can_dec, |d| d.on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| super::annot_do(BarAction::NumberReset, cx))))),
+                )
+                .child(icon_button("annot-num-next", IconName::Plus, text::number_next().into(), false, true, &c, BarAction::NumberStep(1), cx))
+                .child(
+                    h_flex()
+                        .id("annot-num-style")
+                        .h(px(32.))
+                        .px(px(8.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(text::number_style()).build(w, cx))
+                        .child(style_label)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.defer(move |cx| super::annot_do(BarAction::NumberStyle(next_style), cx)))),
+                )
+                .child(icon_button("annot-connect-steps", IconName::ArrowUpRight, text::number_connect_tip().into(), connect_steps, true, &c, BarAction::ToggleConnectSteps, cx));
         }
 
         let mut colours = h_flex().gap(px(1.)).items_center();

@@ -136,7 +136,7 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
             }
             Kind::Pencil(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width, &paint(it.color, 1.0, true)),
             Kind::Marker(v) => stroke_points(&mut pm, v.iter().map(|p| local(*p)).collect(), it.width * MARKER_FACTOR, &paint(it.color, MARKER_ALPHA, true)),
-            Kind::Number { at, n, label, label_ext } => {
+            Kind::Number { at, n, style, label, label_ext } => {
                 let c = local(*at);
                 let pill = model::step_label_pill(*at, it.width, label, *label_ext, false);
                 let mut pb = PathBuilder::new();
@@ -154,10 +154,13 @@ pub fn render(frame: &mut Frame, origin: (i32, i32), items: &[Item], connect_ste
                 if let Some(path) = pb.finish() {
                     pm.fill_path(&path, &paint(it.color, 1.0, true), FillRule::Winding, Transform::identity(), None);
                 }
-                if let Some(mask) = gdi_text::render(&n.to_string(), it.width * 1.15) {
+                let num_text = model::format_step(*n, *style);
+                let scale = if num_text.len() >= 2 { 0.92 } else { 1.15 };
+                let font_px = it.width * scale;
+                if let Some(mask) = gdi_text::render(&num_text, font_px) {
                     let (mw, mh) = (mask.w as f32, mask.h as f32);
                     // (the box of the digits, not the mask's padding: the measure is the digits' width)
-                    let tw = gdi_text::measure(&n.to_string(), it.width * 1.15).unwrap_or(mw);
+                    let tw = gdi_text::measure(&num_text, font_px).unwrap_or(mw);
                     let (x, y) = ((c.0 - tw / 2.0).round() as i32, (c.1 - mh / 2.0 + 1.0).round() as i32);
                     blend_mask(&mut pm, &mask, (x, y), it.color.contrast());
                 }
@@ -244,7 +247,7 @@ fn blend_mask(pm: &mut Pixmap, mask: &gdi_text::Mask, at: (i32, i32), c: Color) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annot::model::{CensorMode, Doc, Tool};
+    use crate::annot::model::{CensorMode, Doc, NumberStyle, Tool};
 
     /// A frame of one colour (B G R).
     fn flat(w: u32, h: u32, bgr: [u8; 3]) -> Frame {
@@ -345,7 +348,7 @@ mod tests {
     fn a_numbered_marker_is_a_disc_with_its_digit_in_the_contrasting_colour() {
         let mut d = doc();
         d.color = Color(0xE5, 0x48, 0x4D);
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 7, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 7, style: NumberStyle::Digits, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         assert_eq!(at(&f, 100 - 17, 100), [0x4D, 0x48, 0xE5], "the disc's own colour near its edge");
@@ -353,6 +356,17 @@ mod tests {
         // the digit: some pixel inside the disc is white (the digit's colour on this red)
         let white = (80..120).flat_map(|y| (88..112).map(move |x| (x, y))).filter(|&(x, y)| at(&f, x, y) == [255, 255, 255]).count();
         assert!(white > 5, "the digit has {white} white pixels");
+    }
+
+    #[test]
+    fn a_lettered_marker_renders_inside_the_disc() {
+        let mut d = doc();
+        d.color = Color(0xE5, 0x48, 0x4D);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (100.0, 100.0), n: 27, style: NumberStyle::Letters, label: String::new(), label_ext: (0.0, 0.0) }, 20.0);
+        let mut f = flat(200, 200, [255, 255, 255]);
+        render(&mut f, (0, 0), &[it], false);
+        let white = (80..120).flat_map(|y| (84..116).map(move |x| (x, y))).filter(|&(x, y)| at(&f, x, y) == [255, 255, 255]).count();
+        assert!(white > 5, "the letters have {white} white pixels");
     }
 
     #[test]
@@ -406,7 +420,7 @@ mod tests {
         let label = "Open".to_string();
         let r = 16.0;
         let ext = model::text_extent(&label, model::step_label_font(r));
-        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, label: label.clone(), label_ext: ext }, r);
+        let it = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 2, style: NumberStyle::Digits, label: label.clone(), label_ext: ext }, r);
         let mut f = flat(200, 200, [255, 255, 255]);
         render(&mut f, (0, 0), &[it], false);
         // inside the pill to the right of the disc: red fill
@@ -425,8 +439,8 @@ mod tests {
     fn step_connectors_paint_between_steps_only_when_enabled() {
         let mut d = doc();
         d.color = Color(255, 0, 0);
-        let s1 = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 1, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
-        let s2 = item(&mut d, Tool::Number, Kind::Number { at: (160.0, 100.0), n: 2, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
+        let s1 = item(&mut d, Tool::Number, Kind::Number { at: (40.0, 100.0), n: 1, style: NumberStyle::Digits, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
+        let s2 = item(&mut d, Tool::Number, Kind::Number { at: (160.0, 100.0), n: 2, style: NumberStyle::Digits, label: String::new(), label_ext: (0.0, 0.0) }, 15.0);
         let items = [s1, s2];
 
         let mut f_off = flat(200, 200, [255, 255, 255]);

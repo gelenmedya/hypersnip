@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use crate::annot::input::Command;
-use crate::annot::model::{CensorMode, Color, Tool};
+use crate::annot::model::{CensorMode, Color, NumberStyle, Tool};
 use crate::rect::Rect;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,9 @@ pub enum Step {
     Colour(Color),
     Size(usize),
     Censor(CensorMode),
+    NumberDelta(i32),
+    NumberReset,
+    NumberStyle(NumberStyle),
     /// The toolbar's GIF switch.
     Gif,
     ConnectSteps(bool),
@@ -91,6 +94,13 @@ pub fn parse(text: &str) -> Vec<Step> {
                     "solid" => Some(Step::Censor(CensorMode::Solid)),
                     _ => None,
                 },
+                ("number_step", [n]) => Some(Step::NumberDelta(*n)),
+                ("number_reset", _) => Some(Step::NumberReset),
+                ("number_style", _) => match arg.trim() {
+                    "digits" => Some(Step::NumberStyle(NumberStyle::Digits)),
+                    "letters" => Some(Step::NumberStyle(NumberStyle::Letters)),
+                    _ => None,
+                },
                 ("connect_steps", [n]) => Some(Step::ConnectSteps(*n != 0)),
                 ("undo", _) => Some(Step::Command(Command::Undo)),
                 ("redo", _) => Some(Step::Command(Command::Redo)),
@@ -144,7 +154,7 @@ mod tests {
         );
         assert!(parse("").is_empty());
         assert_eq!(
-            parse("select=0,0,9,9;tool=rect;drag=1,2,3,4;drag=1,2,3,4,1;click=5,6;type=hi, there;colour=1,2,3;size=7;censor=blur;connect_steps=1;connect_steps=0;undo;enter;tool=nope"),
+            parse("select=0,0,9,9;tool=rect;drag=1,2,3,4;drag=1,2,3,4,1;click=5,6;type=hi, there;colour=1,2,3;size=7;censor=blur;number_step=-1;number_step=1;number_reset;number_style=letters;connect_steps=1;connect_steps=0;undo;enter;tool=nope"),
             vec![
                 Step::Select(Rect::new(0, 0, 9, 9)),
                 Step::Tool(Tool::Rect),
@@ -155,6 +165,10 @@ mod tests {
                 Step::Colour(Color(1, 2, 3)),
                 Step::Size(2),
                 Step::Censor(CensorMode::Blur),
+                Step::NumberDelta(-1),
+                Step::NumberDelta(1),
+                Step::NumberReset,
+                Step::NumberStyle(NumberStyle::Letters),
                 Step::ConnectSteps(true),
                 Step::ConnectSteps(false),
                 Step::Command(Command::Undo),
