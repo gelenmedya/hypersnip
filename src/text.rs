@@ -137,7 +137,7 @@ pub fn hotkey_prompt() -> &'static str {
     t!("Press the keys…")
 }
 pub fn hotkey_hint() -> &'static str {
-    t!("A global shortcut for a snip. hypersnip then keeps running without a window to hold it, and can start with Windows. With none it ends when this window closes. rustyfiles starts a snip with Win+Shift+S by itself")
+    t!("A global shortcut for a snip. hypersnip then keeps running without a window to hold it, and can start with Windows. With none it ends when this window closes. While rustyfiles runs in place of Explorer, Win+Shift+S starts a snip too")
 }
 pub fn hotkey_taken() -> &'static str {
     t!("Another program has this shortcut")
