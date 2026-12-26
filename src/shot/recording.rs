@@ -236,8 +236,10 @@ impl Render for RecorderView {
 
 /// Explorer opens the folder with the file selected.
 fn show_in_folder(path: &std::path::Path) {
-    let arg = format!("/select,{}", path.display());
-    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+    use std::os::windows::process::CommandExt;
+    // (the quotes go around the path alone: `arg` puts them around the whole "/select,..." when the name has a space, which every
+    // recording's has, and Explorer then opens Documents; issue 26)
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 /// The region was chosen with the GIF switch on: the overlay goes and the recording begins.
