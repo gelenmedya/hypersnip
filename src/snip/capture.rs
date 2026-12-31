@@ -42,6 +42,7 @@ pub struct Captured {
     pub monitors: Vec<Monitor>,
     /// Topmost first.
     pub windows: Vec<Win>,
+    pub children: Vec<(isize, Win)>,
     /// How long the pixel copy took (the monitors together).
     pub took: Duration,
 }
@@ -162,7 +163,8 @@ pub fn capture_screen() -> Result<(Shot, Vec<Monitor>, Duration), String> {
 pub fn capture_all() -> Result<Captured, String> {
     let (shot, monitors, took) = capture_screen()?;
     let windows = list_windows();
-    Ok(Captured { shot, monitors, windows, took })
+    let children = list_children(&windows);
+    Ok(Captured { shot, monitors, windows, children, took })
 }
 
 // ---------------------------------------------------------------- the window list
@@ -242,6 +244,28 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
 }
 
 /// The windows the window mode can pick, topmost first. Cheap (a few milliseconds): reads, never changes a window.
+fn list_children(windows: &[Win]) -> Vec<(isize, Win)> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+    unsafe extern "system" fn child(hwnd: HWND, data: LPARAM) -> BOOL {
+        let (parent, out) = unsafe { &mut *(data.0 as *mut (Win, Vec<(isize, Win)>)) };
+        let mut r = RECT::default();
+        if unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() } {
+            let rect = Rect::new(r.left, r.top, r.right, r.bottom).intersect(&parent.rect);
+            if rect.width() >= 24 && rect.height() >= 24 && rect != parent.rect {
+                out.push((parent.hwnd, Win { hwnd: hwnd.0 as isize, rect }));
+            }
+        }
+        BOOL(1)
+    }
+    let mut all = Vec::new();
+    for parent in windows {
+        let mut pair = (*parent, Vec::<(isize, Win)>::new());
+        unsafe { let _ = EnumChildWindows(Some(HWND(parent.hwnd as *mut _)), Some(child), LPARAM(&mut pair as *mut _ as isize)); }
+        all.extend(pair.1);
+    }
+    all
+}
+
 pub fn list_windows() -> Vec<Win> {
     let mut v: Vec<Win> = Vec::new();
     unsafe {

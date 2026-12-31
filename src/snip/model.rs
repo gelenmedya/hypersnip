@@ -38,6 +38,7 @@ pub struct Model {
     monitors: Vec<Monitor>,
     /// Topmost first.
     windows: Vec<Win>,
+    children: Vec<(isize, Win)>,
     limit: Rect,
     pointer: Option<Pt>,
     /// Where the button went down in the region mode.
@@ -49,7 +50,11 @@ pub struct Model {
 impl Model {
     pub fn new(monitors: Vec<Monitor>, windows: Vec<Win>) -> Model {
         let limit = geom::virtual_screen(&monitors);
-        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, snap: true }
+        Model { mode: Mode::Region, monitors, windows, children: Vec::new(), limit, pointer: None, drag_from: None, snap: true }
+    }
+
+    pub fn set_children(&mut self, children: Vec<(isize, Win)>) {
+        self.children = children;
     }
 
     pub fn mode(&self) -> Mode {
@@ -132,7 +137,13 @@ impl Model {
 
     /// The window under `p` while the region mode snaps to windows.
     fn snapped(&self, p: Pt) -> Option<Rect> {
-        if self.snap { self.window_under(p) } else { None }
+        if !self.snap { return None; }
+        let i = geom::window_at(p, &self.windows, &self.limit)?;
+        let parent = self.windows[i];
+        self.children.iter().filter(|(owner, child)| *owner == parent.hwnd && child.rect.contains(p.0, p.1))
+            .min_by_key(|(_, child)| i64::from(child.rect.width()) * i64::from(child.rect.height()))
+            .and_then(|(_, child)| geom::window_region(child, &self.limit))
+            .or_else(|| geom::window_region(&parent, &self.limit))
     }
 
     #[cfg(test)]

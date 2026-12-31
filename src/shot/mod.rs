@@ -51,6 +51,7 @@ mod bar;
 mod finish;
 mod notice;
 mod ocr_view;
+mod ocr_layer;
 mod overlay;
 mod pin;
 pub mod plan;
@@ -445,7 +446,7 @@ fn hidden_popup(x: f32, y: f32, w: f32, h: f32, display: Option<DisplayId>, back
 /// The overlay over the captured screen. `chosen`: a region chosen already (a kept snip opened again): it opens with the drawing
 /// tools, and the mode toolbar is not made.
 fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
-    let Captured { mut shot, monitors, windows, took } = captured;
+    let Captured { mut shot, monitors, windows, children, took } = captured;
     log::info!("snip: {} monitor(s) captured in {} ms, {} window(s) listed", monitors.len(), took.as_millis(), windows.len());
     let mut sources = Vec::with_capacity(shot.parts.len());
     for (rect, f) in shot.parts {
@@ -465,6 +466,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     let pointer = crate::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
     let mut model = Model::new(monitors.clone(), windows);
+    model.set_children(children);
     // (the window under the pointer is outlined from the first frame, before the pointer has moved)
     if let Some(p) = pointer {
         model.pointer_moved(p);
@@ -736,7 +738,7 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
         return;
     }
     // (the setting that copies at once, as Snipping Tool does: asked for on Discord, 2026-12-19)
-    if !tools && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.instant) {
+    if !tools && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.instant && !s.auto_ocr) {
         take(region, cx);
         return;
     }
@@ -750,6 +752,7 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
         s.annot = Some(Annot::new(region, limit, m.scale));
         cx.notify();
     });
+    refresh_live_ocr(cx);
     // the mode toolbar goes (its modes were for choosing)
     let old = cx.update_global::<Session, _>(|s, _| s.toolbar.take());
     if let Some(h) = old {
@@ -763,7 +766,7 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     let (x, y, w, h) = crate::win::monitors::logical_bounds(bar_rect, m.scale);
     let opts = hidden_popup(x, y, w, h, display_of(&m, &infos, cx), WindowBackgroundAppearance::Transparent);
     let st = state.clone();
-    match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| AnnotBarView::new(st, window, cx))) {
+    match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| AnnotBarView::new(st, window, bar_rect, m, cx))) {
         Ok(handle) => {
             let hwnd = handle.update(cx, |_, window, _| hwnd_of(window)).unwrap_or(0);
             cx.update_global::<Session, _>(|s, _| s.annot_bar = Some(handle));
@@ -802,10 +805,18 @@ pub(crate) enum Ptr {
 }
 
 pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App) {
+    if kind == Ptr::Down { annot_bar::close_menu(cx); }
     use crate::annot::gesture::Done;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
     let done = state.update(cx, |s, cx| {
         let a = s.annot.as_mut()?;
+        if a.doc.tool == Tool::Select && a.doc.items.is_empty() && a.live.region == Some(a.doc.sel) && !a.gesture.active() {
+            let local = (p.0 - a.doc.sel.left as f32, p.1 - a.doc.sel.top as f32);
+            if a.live.pointer(kind, local) {
+                cx.notify();
+                return Some(Done::Nothing);
+            }
+        }
         let r = match kind {
             Ptr::Down => {
                 a.gesture.press(&mut a.doc, p, shift);
@@ -853,9 +864,48 @@ fn annot_after(cx: &mut App) {
         cx.notify();
         Some(a.doc.editing.is_some())
     });
+    refresh_live_ocr(cx);
     if let (Some(typing), Some(k)) = (typing, cx.try_global::<Session>().and_then(|s| s._keys.as_ref())) {
         k.set_typing(typing);
     }
+}
+
+/// Recognize the frozen, unannotated selection without opening a window.
+fn refresh_live_ocr(cx: &mut App) {
+    let Some(settings) = cx.try_global::<Settings>() else { return };
+    if !settings.auto_ocr { return; }
+    let lang = settings.ocr_language.clone();
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let job = state.update(cx, |s, cx| {
+        let a = s.annot.as_mut()?;
+        if a.gesture.active() || a.live.region == Some(a.doc.sel) { return None; }
+        let region = a.doc.sel;
+        a.live.reset(region);
+        cx.notify();
+        Some((region, a.live.generation, s.sources.clone()))
+    });
+    let Some((region, generation, sources)) = job else { return };
+    cx.spawn(async move |cx| {
+        let result = cx.background_executor().spawn(async move {
+            let parts: Vec<_> = sources.iter().map(Source::part).collect();
+            let frame = crate::snip::frame::crop_parts(&parts, region)?;
+            match crate::win::ocr::recognize_bgra_full(&frame.bgra, frame.width, frame.height, Some(&lang)) {
+                Ok(output) => Some(output),
+                Err(e) => { log::warn!("live OCR: {e}"); None }
+            }
+        }).await;
+        cx.update(|cx| {
+            let current = cx.try_global::<Session>().map(|s| s.state.clone());
+            if current.as_ref() != Some(&state) { return; }
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut()
+                    && a.live.generation == generation && a.doc.sel == region {
+                    if let Some(output) = result { a.live.words = output.words; }
+                    cx.notify();
+                }
+            });
+        });
+    }).detach();
 }
 
 /// One key of the session, from the hook.
@@ -883,7 +933,16 @@ enum Finish {
 pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
     match cmd {
-        Command::Copy => return finish_annot(Finish::CopyOnly, cx),
+        Command::Copy => {
+            let selected = state.read(cx).annot.as_ref().filter(|a| a.doc.tool == Tool::Select && a.doc.items.is_empty() && a.live.region == Some(a.doc.sel)).and_then(|a| a.live.selected_text());
+            if let Some(value) = selected {
+                cx.background_executor().spawn(async move {
+                    if let Err(e) = crate::snip::clip::write_text(&value) { log::warn!("live OCR copy: {e}"); }
+                }).detach();
+                return;
+            }
+            return finish_annot(Finish::CopyOnly, cx);
+        }
         Command::Save => return finish_annot(Finish::Save, cx),
         Command::Default => return finish_annot(Finish::Default, cx),
         _ => {}
@@ -896,6 +955,7 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.doc.finish_edit();
                 a.gesture.abort(&mut a.doc);
                 a.doc.tool = t;
+                a.live.clear_selection();
                 // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
                 if t != Tool::Select {
                     a.doc.selected = None;
@@ -916,6 +976,8 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 // a drag in the air is dropped first, then the typing ends, then the selection goes, and only then the snip is cancelled
                 if a.gesture.active() {
                     a.gesture.abort(&mut a.doc);
+                } else if a.live.clear_selection() {
+                    // First Escape clears the OCR selection.
                 } else if !a.doc.escape() {
                     cancel_it = true;
                 }
@@ -947,7 +1009,7 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
         BarAction::Tool(t) => annot_command(Command::Tool(t), cx),
         BarAction::Undo => annot_command(Command::Undo, cx),
         BarAction::Redo => annot_command(Command::Redo, cx),
-        BarAction::Copy => annot_command(Command::Copy, cx),
+        BarAction::Copy => finish_annot(Finish::CopyOnly, cx),
         BarAction::Save => annot_command(Command::Save, cx),
         BarAction::SaveAs => finish_annot(Finish::SaveAs, cx),
         BarAction::Close => cancel(cx),
@@ -1057,11 +1119,12 @@ fn pin_annot(cx: &mut App) {
 fn open_pin(frame: crate::snip::frame::Frame, region: Rect, on: usize, monitors: &[Monitor], cx: &mut App) {
     let Some(m) = monitors.get(on) else { return ended(cx) };
     let (width, height) = (frame.width, frame.height);
+    let ocr_job = Some((frame.bgra.clone(), cx.try_global::<Settings>().map(|s| s.ocr_language.clone()).unwrap_or_default()));
     let Some(src) = Source::from_frame(region, frame) else { return ended(cx) };
     let image = src.image;
     let infos = crate::win::monitors::list();
     let (x, y, w, h) = crate::win::monitors::logical_bounds(region, m.scale);
-    let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Opaque);
+    let opts = hidden_popup(x, y, w, h, display_of(m, &infos, cx), WindowBackgroundAppearance::Transparent);
     PINNED.fetch_add(1, Ordering::Relaxed);
     let handle = match cx.open_window_sync(opts, move |_window, cx| cx.new(|cx| PinView::new(image, width, height, cx))) {
         Ok(h) => h,
@@ -1073,10 +1136,21 @@ fn open_pin(frame: crate::snip::frame::Frame, region: Rect, on: usize, monitors:
     };
     let Ok(hwnd) = handle.update(cx, |_, window, _| hwnd_of(window)) else { return };
     pin::place_pinned(hwnd, region);
+    if let Some((bytes, lang)) = ocr_job {
+        cx.spawn(async move |cx| {
+            let result = cx.background_executor().spawn(async move {
+                crate::win::ocr::recognize_bgra_full(&bytes, width, height, Some(&lang))
+            }).await;
+            cx.update(|cx| {
+                let _ = handle.update(cx, |v, _, cx| v.set_ocr_result(result, cx));
+            });
+        }).detach();
+    }
 }
 
 /// The overlay's windows close and the session ends. Returns what it held, so that the caller can still use its state.
 fn close_session(cx: &mut App) -> Option<Session> {
+    annot_bar::close_menu(cx);
     if !cx.has_global::<Session>() {
         return None;
     }
@@ -1168,19 +1242,9 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
         settings.autosave = save;
     }
     let out = Output::of(&settings);
-    let auto_ocr = settings.auto_ocr;
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-copy".into()).spawn(move || {
-        let ocr_frame = if auto_ocr {
-            let parts: Vec<crate::snip::frame::Part<'_>> = sources.iter().map(Source::part).collect();
-            crate::snip::frame::crop_parts(&parts, region).map(|mut frame| {
-                let _ = crate::annot::raster::render(&mut frame, (region.left, region.top), &items, connect_steps);
-                std::sync::Arc::new(frame)
-            })
-        } else {
-            None
-        };
         let mut made = finish::run(&sources, region, &items, connect_steps, &settings, &out);
         // (the pictures go with this thread: the memory is back before the notice has been read)
         drop(sources);
@@ -1197,7 +1261,7 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
                 made.outcome.saved = Some(res);
             }
         }
-        let _ = tx.send((made, picked_dir, ocr_frame));
+        let _ = tx.send((made, picked_dir));
     });
     if let Err(e) = spawned {
         // (the failure notice first: a `--snip` process ends when nothing is left, and the notice is what is left)
@@ -1207,10 +1271,7 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
     cx.spawn(async move |cx| {
         let made = rx.await;
         cx.update(|cx| match made {
-            Ok((m, picked_dir, ocr_frame)) => {
-                if let Some(frame) = ocr_frame {
-                    open_ocr(frame, cx);
-                }
+            Ok((m, picked_dir)) => {
                 if let Some(dir) = picked_dir
                     && let Some(updated) = cx.try_global::<Settings>().map(|s| {
                         let mut next = s.clone();

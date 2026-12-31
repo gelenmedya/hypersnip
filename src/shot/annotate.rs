@@ -41,12 +41,13 @@ struct Patch {
 pub struct Annot {
     pub doc: Doc,
     pub gesture: Gesture,
+    pub live: super::ocr_layer::LiveText,
     patches: HashMap<u32, Patch>,
 }
 
 impl Annot {
     pub fn new(sel: Rect, limit: Rect, unit: f32) -> Annot {
-        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), patches: HashMap::new() }
+        Annot { doc: Doc::new(sel, limit, unit, model::STANDARD[0]), gesture: Gesture::default(), live: super::ocr_layer::LiveText::default(), patches: HashMap::new() }
     }
 
     /// Makes the previews of the censors that have none or a stale one, and forgets those of censors that are gone. Called when a
@@ -210,6 +211,14 @@ pub fn layer(a: &Annot, m: Monitor, win_w: f32, win_h: f32, accent: Hsla) -> imp
                 }
             }
             _ => {}
+        }
+    }
+    if doc.tool == model::Tool::Select && doc.items.is_empty() && a.live.region == Some(doc.sel) {
+        for word in a.live.selected_words() {
+            let at = lp(&m, (doc.sel.left as f32 + word.x, doc.sel.top as f32 + word.y));
+            inner = inner.child(div().absolute().left(at.x).top(at.y)
+                .w(px(word.width / s)).h(px(word.height / s))
+                .bg(hsla(0.60, 0.90, 0.55, 0.35)));
         }
     }
     div().absolute().left(px(sx)).top(px(sy)).w(px(sw)).h(px(sh)).overflow_hidden().child(inner)

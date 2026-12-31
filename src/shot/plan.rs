@@ -25,13 +25,9 @@ pub fn toolbar_width(labels: f32) -> f32 {
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
-/// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
-/// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 13 tools, 553 with the censor's choices.)
-/// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 690.0;
-pub const ANNOT_BAR_H: f32 = 88.0;
+/// Compact single-row annotation bar, in logical pixels.
+pub const ANNOT_BAR_W: f32 = 758.0;
+pub const ANNOT_BAR_H: f32 = 44.0;
 pub const ANNOT_BAR_GAP: f32 = 12.0;
 
 /// The notice's size, logical px (wide enough for Metni kopyala and Save beside the words).
@@ -72,8 +68,12 @@ pub fn notice_rect(m: &Monitor, work: &Rect) -> Rect {
 /// The annotation bar: centred under the snip's rectangle, above it when there is no room below, inside its bottom when there is none
 /// above either (a snip of the whole screen). Always on the monitor `m` (the one under the middle of the snip).
 pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
+    annot_bar_rect_width(sel, m, ANNOT_BAR_W)
+}
+
+pub fn annot_bar_rect_width(sel: &Rect, m: &Monitor, width: f32) -> Rect {
     let s = scale_of(m);
-    let (w, h, gap) = ((ANNOT_BAR_W * s).round() as i32, (ANNOT_BAR_H * s).round() as i32, (ANNOT_BAR_GAP * s).round() as i32);
+    let (w, h, gap) = ((width * s).round() as i32, (ANNOT_BAR_H * s).round() as i32, (ANNOT_BAR_GAP * s).round() as i32);
     let w = w.min(m.rect.width());
     let mid = (sel.left + sel.right) / 2;
     let left = (mid - w / 2).clamp(m.rect.left, (m.rect.right - w).max(m.rect.left));
@@ -88,6 +88,7 @@ pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
     };
     Rect::new(left, top, left + w, top + h)
 }
+
 
 /// The GIF recording's panel (logical px) and its place: beside the region like the annotation bar (below it, above it, else inside its
 /// bottom); it is kept out of the recording, so standing inside the region does no harm.

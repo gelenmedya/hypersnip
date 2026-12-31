@@ -77,10 +77,13 @@ fn resize_pinned(hwnd: isize, width: i32, height: i32) {
 
 pub struct PinView {
     image: Arc<RenderImage>,
+    original: Arc<RenderImage>,
     base_w: u32,
     base_h: u32,
     scale: f32,
     focus: FocusHandle,
+    live: super::ocr_layer::LiveText,
+    opacity: f32,
 }
 
 impl PinView {
@@ -89,7 +92,23 @@ impl PinView {
             super::pin_closed(cx);
         })
         .detach();
-        PinView { image, base_w, base_h, scale: 1.0, focus: cx.focus_handle() }
+        PinView { original: image.clone(), image, base_w, base_h, scale: 1.0, focus: cx.focus_handle(), live: Default::default(), opacity: 1.0 }
+    }
+
+    pub fn set_ocr_result(&mut self, result: Result<crate::win::ocr::OcrOutput, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(output) => {
+                self.live.words = output.words;
+            }
+            Err(e) => log::warn!("pinned OCR: {e}"),
+        }
+        cx.notify();
+    }
+
+    fn local(&self, p: Point<Pixels>, window: &Window) -> (f32, f32) {
+        let size = window.viewport_size();
+        (f32::from(p.x) * self.base_w as f32 / f32::from(size.width).max(1.),
+         f32::from(p.y) * self.base_h as f32 / f32::from(size.height).max(1.))
     }
 
     fn close(window: &mut Window, cx: &mut Context<Self>) {
@@ -98,11 +117,26 @@ impl PinView {
     }
 
     fn zoom(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let shift = ev.modifiers.shift || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0 };
         let dy = match ev.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+            ScrollDelta::Lines(p) => if shift && p.y == 0. { p.x } else { p.y },
+            ScrollDelta::Pixels(p) => if shift && f32::from(p.y) == 0. { f32::from(p.x) / 40. } else { f32::from(p.y) / 40. },
         };
         if dy == 0.0 {
+            return;
+        }
+        if shift {
+            self.opacity = (self.opacity + 0.02 * dy.signum()).clamp(0.10, 1.0);
+            if let Some(bytes) = self.original.as_bytes(0) {
+                let mut pixels = bytes.to_vec();
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = (pixel[3] as f32 * self.opacity).round() as u8;
+                }
+                if let Some(buf) = image::RgbaImage::from_raw(self.base_w, self.base_h, pixels) {
+                    self.image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                }
+            }
+            cx.notify();
             return;
         }
         let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
@@ -120,10 +154,15 @@ impl PinView {
 }
 
 impl Render for PinView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
         // the line tells the picture from a background of its own colour; the settings can leave it out (issue 21)
         let line = !cx.try_global::<Settings>().is_some_and(|s| s.pin_borderless);
+        let size = window.viewport_size();
+        let sx = f32::from(size.width) / self.base_w as f32;
+        let sy = f32::from(size.height) / self.base_h as f32;
+        let text_hits = self.live.words.iter().map(|w| div().absolute().left(px(w.x * sx)).top(px(w.y * sy)).w(px(w.width * sx)).h(px(w.height * sy)).cursor_text()).collect::<Vec<_>>();
+        let highlights = self.live.selected_words().iter().map(|w| div().absolute().left(px(w.x * sx)).top(px(w.y * sy)).w(px(w.width * sx)).h(px(w.height * sy)).bg(hsla(0.60, 0.90, 0.55, 0.35))).collect::<Vec<_>>();
         div()
             .id("pin-window")
             .group("pin")
@@ -135,23 +174,50 @@ impl Render for PinView {
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    crate::snip::place::take_front(super::hwnd_of(window));
                     this.focus.focus(window, cx);
-                    begin_native_drag(super::hwnd_of(window));
+                    let p = this.local(ev.position, window);
+                    if ev.modifiers.alt || !this.live.pointer(super::Ptr::Down, p) {
+                        this.live.clear_selection();
+                        begin_native_drag(super::hwnd_of(window));
+                    }
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_, _, window, cx| Self::close(window, cx)),
             )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.live.dragging() {
+                    let p = this.local(ev.position, window);
+                    this.live.pointer(super::Ptr::Move, p);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                let p = this.local(ev.position, window);
+                if this.live.pointer(super::Ptr::Up, p) { cx.notify(); }
+            }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.zoom(ev, window, cx)))
-            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    Self::close(window, cx);
+                    if this.live.clear_selection() { cx.notify(); } else { Self::close(window, cx); }
+                } else if ev.keystroke.modifiers.control && ev.keystroke.key == "a" {
+                    this.live.select_all();
+                    cx.notify();
+                } else if ev.keystroke.modifiers.control && ev.keystroke.key == "c"
+                    && let Some(value) = this.live.selected_text() {
+                    cx.background_executor().spawn(async move {
+                        if let Err(e) = crate::snip::clip::write_text(&value) { log::warn!("pinned OCR copy: {e}"); }
+                    }).detach();
                 }
             }))
             // filled: the window's shape is a pixel off the picture's, and the strip left beside it showed as a white line (issue 21)
             .child(img(image).size_full().object_fit(ObjectFit::Fill))
+            .children(highlights)
+            .children(text_hits)
             .child(
                 div()
                     .id("pin-close")
