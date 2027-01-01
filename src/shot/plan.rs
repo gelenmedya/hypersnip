@@ -25,12 +25,13 @@ pub fn toolbar_width(labels: f32) -> f32 {
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
-/// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
-/// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 13 tools, 553 with the censor's choices.)
+/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is set by its widest row, the first with the
+/// censor's choices or the area's buttons: 8 on each side; 17 tools of 32 with 2 between (576); a line of 9 and three buttons of 32
+/// with 2 before each (113). 705 in all, 724 leaves 19 to spare. (The second row is narrower, 688 with a picked colour: ten swatches of
+/// 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo, copy, save, save as, pin, OCR and close (8 of 32,
+/// 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the groups.)
 /// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 690.0;
+pub const ANNOT_BAR_W: f32 = 724.0;
 pub const ANNOT_BAR_H: f32 = 88.0;
 pub const ANNOT_BAR_GAP: f32 = 12.0;
 
@@ -51,6 +52,22 @@ fn centred(across: &Rect, y: i32, w: f32, h: f32, scale: f32) -> Rect {
     let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
     let left = across.left + (across.width() - dw) / 2;
     Rect::new(left, y, left + dw, y + dh)
+}
+
+/// Where a loupe of `side` goes in a window of `window` size: `away` below and right of the pointer `at`, else the next corner that
+/// has room and does not meet `avoid` (left, top, right, bottom). All in the window's logical px.
+pub fn beside(at: (f32, f32), side: f32, away: f32, window: (f32, f32), avoid: (f32, f32, f32, f32)) -> (f32, f32) {
+    let (right, left, below, above) = (at.0 + away, at.0 - away - side, at.1 + away, at.1 - away - side);
+    let free = |&(l, t): &(f32, f32)| {
+        let clear = l + side <= avoid.0 || l >= avoid.2 || t + side <= avoid.1 || t >= avoid.3;
+        l >= 0.0 && t >= 0.0 && l + side <= window.0 && t + side <= window.1 && clear
+    };
+    [(right, below), (right, above), (left, below), (left, above)].into_iter().find(free).unwrap_or_else(|| {
+        // no corner (the pointer is above a bar at the top of the window): past the bar, and never out of the window
+        let l = if right + side <= window.0 { right } else { left };
+        let t = if avoid.3 + away + side <= window.1 { avoid.3 + away } else { avoid.1 - away - side };
+        (l.clamp(0.0, (window.0 - side).max(0.0)), t.clamp(0.0, (window.1 - side).max(0.0)))
+    })
 }
 
 /// The toolbar, `width` logical px wide: centred at the top of the monitor.
@@ -87,6 +104,29 @@ pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
         (sel.bottom - gap - h).clamp(m.rect.top, (m.rect.bottom - h).max(m.rect.top))
     };
     Rect::new(left, top, left + w, top + h)
+}
+
+/// The style strip's height and its gap to the text, logical px.
+pub const STRIP_H: f32 = 32.0;
+const STRIP_GAP: f32 = 6.0;
+
+/// The style strip (`width` logical px) beside the text at `text`: above it; below when there is no room above (the monitor's edge or
+/// the annotation bar `bar`); over it when there is room on neither side. Always whole on the monitor and never under the bar.
+pub fn strip_rect(text: &Rect, m: &Monitor, bar: &Rect, width: f32) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((width * s).round() as i32, (STRIP_H * s).round() as i32, (STRIP_GAP * s).round() as i32);
+    let left = text.left.min(m.rect.right - w).max(m.rect.left);
+    let at = |top: i32| Rect::new(left, top, left + w, top + h);
+    let under_bar = |r: &Rect| r.left < bar.right && bar.left < r.right && r.top < bar.bottom && bar.top < r.bottom;
+    let free = |r: &Rect| r.top >= m.rect.top && r.bottom <= m.rect.bottom && !under_bar(r);
+    if let Some(r) = [at(text.top - gap - h), at(text.bottom + gap)].into_iter().find(free) {
+        return r;
+    }
+    let over = at(text.top.min(m.rect.bottom - h).max(m.rect.top));
+    if !under_bar(&over) {
+        return over;
+    }
+    if bar.top - h >= m.rect.top { at(bar.top - h) } else { at(bar.bottom) }
 }
 
 /// The GIF recording's panel (logical px) and its place: beside the region like the annotation bar (below it, above it, else inside its
@@ -588,4 +628,34 @@ mod tests {
         assert_eq!(r.top, 300 + 18);
         assert!(r.left >= -2880 && r.right <= 0);
     }
+
+    #[test]
+    fn a_loupe_takes_the_first_corner_with_room_that_the_bar_does_not_cover() {
+        let window = (1000.0, 800.0);
+        let none = (0.0, 0.0, 0.0, 0.0);
+        assert_eq!(beside((100.0, 100.0), 200.0, 20.0, window, none), (120.0, 120.0));
+        assert_eq!(beside((100.0, 700.0), 200.0, 20.0, window, none), (120.0, 480.0), "no room below");
+        assert_eq!(beside((900.0, 100.0), 200.0, 20.0, window, none), (680.0, 120.0), "no room to the right");
+        // above a bar at the top, where no corner is free: under the bar, on the screen
+        let bar = (300.0, 20.0, 700.0, 70.0);
+        assert_eq!(beside((400.0, 5.0), 200.0, 20.0, window, bar), (420.0, 90.0));
+        assert_eq!(beside((995.0, 5.0), 200.0, 20.0, window, bar), (775.0, 25.0), "right of the bar: left of the pointer");
+        assert_eq!(beside((310.0, 300.0), 200.0, 20.0, window, (300.0, 320.0, 700.0, 370.0)), (330.0, 80.0), "the bar is below: above it");
+    }
+    #[test]
+    fn the_style_strip_goes_above_below_or_over_the_text_and_stays_on_the_monitor() {
+        let m = Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 };
+        let away = Rect::new(0, 900, 10, 910);
+        let strip = |text: Rect, bar: Rect| strip_rect(&text, &m, &bar, 266.0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), away), Rect::new(500, 262, 766, 294), "above");
+        assert_eq!(strip(Rect::new(500, 10, 700, 40), away).top, 46, "below at the top edge");
+        assert_eq!(strip(Rect::new(1900, 300, 1915, 330), away).right, 1920);
+        assert_eq!(strip(Rect::new(-40, 300, 60, 330), away).left, 0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), Rect::new(400, 200, 1100, 290)).top, 336, "the bar is above");
+        let full = Rect::new(500, 5, 700, 1075);
+        assert_eq!(strip(full, away).top, 5, "no room on either side");
+        let r = strip(full, Rect::new(400, 0, 1100, 88));
+        assert!(r.top >= 88 && r.bottom <= 1080, "{r:?}");
+    }
+
 }

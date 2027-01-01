@@ -9,6 +9,7 @@ pub mod known;
 pub mod monitors;
 pub mod ocr;
 pub mod pdf;
+pub mod pointer;
 pub mod registry;
 pub mod single;
 pub mod sound;

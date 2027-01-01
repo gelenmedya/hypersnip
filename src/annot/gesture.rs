@@ -5,7 +5,9 @@
 //! History: a drag that changes something is ONE step, taken at the first real movement (a click on an item that moves nothing is not a
 //! step), and an item that is drawn is one step when the button comes up.
 
-use super::model::{Doc, FRect, Grip, Handle, Item, Kind, PtF, Tool, constrain_line, constrain_square, resize_rect};
+use std::sync::Arc;
+
+use super::model::{Bitmap, Color, Doc, FRect, Grip, Handle, Item, Kind, PtF, Tool, constrain_line, constrain_square, resize_rect};
 use crate::rect::Rect;
 
 #[derive(Clone, Debug)]
@@ -15,12 +17,22 @@ enum Drag {
     Draw { start: PtF },
     /// The crop tool's rectangle.
     Crop { start: PtF },
+    /// The area tool's rectangle.
+    Area { start: PtF },
+    /// A press inside the area: the first real movement lifts it (the pixels are the overlay's, see [`Gesture::wants_lift`]).
+    Lift { from: PtF },
     MoveItem { id: u32, from: PtF, orig: Item, pushed: bool, was_selected: bool },
     GripItem { id: u32, grip: Grip, orig: Item, pushed: bool },
+    /// A text's width grip.
+    Width { id: u32, from: PtF, pushed: bool },
+    /// Selecting in the text being typed.
+    Select { from: PtF },
     ResizeSel { h: Handle, orig: Rect, pushed: bool },
     MoveSel { from: PtF, orig: Rect, pushed: bool },
     /// The picker waits for the release.
     Pick,
+    /// The fill tool: a click or a box, known when the pointer has moved or not.
+    Fill { start: PtF },
 }
 
 /// What a release came to.
@@ -31,6 +43,9 @@ pub enum Done {
     Changed,
     /// The colour at this point is wanted (the pixels are the overlay's).
     Pick(PtF),
+    /// A background is to be filled (the pixels are the overlay's), starting at `from`. `within`: the dragged box, in whole
+    /// pixels; `None`: it was a click.
+    Fill { from: PtF, within: Option<FRect> },
 }
 
 #[derive(Clone, Debug)]
@@ -61,13 +76,35 @@ impl Gesture {
         !matches!(self.drag, Drag::Idle)
     }
 
+    /// A single click's press (the overlay counts clicks).
+    #[cfg(test)]
     pub fn press(&mut self, d: &mut Doc, p: PtF, shift: bool) {
-        let _ = shift;
-        if d.editing.is_some() {
+        self.press_counted(d, p, shift, 1);
+    }
+
+    /// `clicks`: 2 for the second press of a double click.
+    pub fn press_counted(&mut self, d: &mut Doc, p: PtF, shift: bool, clicks: usize) {
+        d.end_nudge();
+        // a text's width grip comes before everything, the snip's handles too (a text often ends at the snip's edge)
+        if let Some(id) = d.width_grip_at(p) {
+            self.drag = Drag::Width { id, from: p, pushed: false };
+            return;
+        }
+        if d.editing().is_some() {
+            if d.in_open_text(p)
+                && let Some(pos) = d.text_position(p)
+            {
+                d.move_caret(|e| if clicks >= 2 { e.select_word(pos) } else { e.set_caret(pos, shift) });
+                self.drag = Drag::Select { from: p };
+                return;
+            }
             d.finish_edit();
         }
         // the handles of the snip's rectangle come first, whatever the tool
-        if let Some(h) = d.sel_handle_at(p) {
+        // (no handles while zoomed in: they are not on the screen then)
+        if let Some(h) = d.sel_handle_at(p).filter(|_| d.zoom <= 1.0) {
+            // (an area would no longer fit a resized snip)
+            d.area = None;
             self.drag = Drag::ResizeSel { h, orig: d.sel, pushed: false };
             return;
         }
@@ -76,7 +113,7 @@ impl Gesture {
         match d.tool {
             Tool::Select => {
                 if let Some(it) = d.selected.and_then(|id| d.item(id)).cloned() {
-                    let reach = 7.0 * d.unit;
+                    let reach = 7.0 * d.reach_unit();
                     if let Some((grip, _)) = it.grips().into_iter().find(|(_, q)| dist(*q, p) <= reach) {
                         self.drag = Drag::GripItem { id: it.id, grip, orig: it, pushed: false };
                         return;
@@ -89,10 +126,26 @@ impl Gesture {
                     self.drag = Drag::MoveItem { id, from: p, orig, pushed: false, was_selected };
                 } else {
                     d.selected = None;
-                    self.drag = if inside { Drag::MoveSel { from: p, orig: d.sel, pushed: false } } else { Drag::Idle };
+                    self.drag = if inside && d.zoom <= 1.0 { Drag::MoveSel { from: p, orig: d.sel, pushed: false } } else { Drag::Idle };
                 }
             }
             _ if !inside => self.drag = Drag::Idle,
+            Tool::Area => {
+                if d.area.is_some_and(|r| r.contains(p)) {
+                    self.drag = Drag::Lift { from: p };
+                    return;
+                }
+                // the piece that was just moved can be moved again; anywhere else starts a new area
+                let again = d.selected.filter(|id| d.top_hit(p) == Some(*id)).and_then(|id| d.item(id)).filter(|i| matches!(i.kind, Kind::Piece { .. })).cloned();
+                d.area = None;
+                match again {
+                    Some(orig) => self.drag = Drag::MoveItem { id: orig.id, from: p, orig, pushed: false, was_selected: false },
+                    None => {
+                        d.selected = None;
+                        self.drag = Drag::Area { start: p };
+                    }
+                }
+            }
             Tool::Text => {
                 let hit = d.top_hit(p).filter(|id| matches!(d.item(*id).map(|i| &i.kind), Some(Kind::Text { .. })));
                 match hit {
@@ -105,15 +158,30 @@ impl Gesture {
             }
             Tool::Number => {
                 let n = d.next_number();
-                d.draft = Some(d.new_item(Kind::Number { at: p, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }));
+                d.draft = Some(d.new_item(Kind::number(p, n, None)));
                 self.drag = Drag::Draw { start: p };
             }
+            Tool::Lens => {
+                // a glass that is there is slid; anywhere else a new one is put down
+                match d.top_hit(p).and_then(|id| d.item(id)).filter(|i| matches!(i.kind, Kind::Lens { .. })).cloned() {
+                    Some(orig) => {
+                        d.selected = Some(orig.id);
+                        self.drag = Drag::MoveItem { id: orig.id, from: p, orig, pushed: false, was_selected: false };
+                    }
+                    None => {
+                        d.selected = None;
+                        d.draft = Some(d.new_item(Kind::Lens { at: p }));
+                        self.drag = Drag::Draw { start: p };
+                    }
+                }
+            }
             Tool::Picker => self.drag = Drag::Pick,
+            Tool::Fill => self.drag = Drag::Fill { start: p },
             Tool::Crop => {
                 d.crop_draft = Some(FRect::from_pts(p, p));
                 self.drag = Drag::Crop { start: p };
             }
-            Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Pencil | Tool::Marker | Tool::Censor | Tool::Spotlight => {
+            Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Pencil | Tool::Marker | Tool::Censor | Tool::Eraser | Tool::Spotlight => {
                 let kind = match d.tool {
                     Tool::Arrow => Kind::Arrow { a: p, b: p },
                     Tool::Line => Kind::Line { a: p, b: p },
@@ -121,6 +189,7 @@ impl Gesture {
                     Tool::Ellipse => Kind::Ellipse(FRect::from_pts(p, p)),
                     Tool::Pencil => Kind::Pencil(vec![p]),
                     Tool::Marker => Kind::Marker(vec![p]),
+                    Tool::Eraser => Kind::Erase(vec![p]),
                     Tool::Censor => Kind::Censor { r: FRect::from_pts(p, p), mode: d.censor },
                     _ => Kind::Spotlight(FRect::from_pts(p, p)),
                 };
@@ -130,10 +199,51 @@ impl Gesture {
         }
     }
 
+    /// The area a movement to `p` is about to lift: the overlay takes its pixels and calls [`Gesture::lift`] before [`Gesture::moved`].
+    pub fn wants_lift(&self, d: &Doc, p: PtF) -> Option<FRect> {
+        match self.drag {
+            Drag::Lift { from } if dist(p, from) >= CLICK_PX * d.reach_unit() => d.area,
+            _ => None,
+        }
+    }
+
+    /// The area became a piece: the drag goes on with it.
+    pub fn lift(&mut self, d: &mut Doc, bitmap: Arc<Bitmap>, fill: Color) {
+        let (Drag::Lift { from }, Some(r)) = (&self.drag, d.area) else { return };
+        let from = *from;
+        let id = d.lift(bitmap, r, fill);
+        let orig = d.item(id).cloned().expect("the lifted piece exists");
+        self.drag = Drag::MoveItem { id, from, orig, pushed: true, was_selected: false };
+    }
+
     pub fn moved(&mut self, d: &mut Doc, p: PtF, shift: bool) {
-        let unit = d.unit;
+        let unit = d.reach_unit();
         match self.drag.clone() {
-            Drag::Idle | Drag::Pick => {}
+            Drag::Idle | Drag::Pick | Drag::Lift { .. } => {}
+            Drag::Width { id, from, pushed } => {
+                if !pushed && dist(p, from) < CLICK_PX * unit {
+                    return;
+                }
+                if !pushed {
+                    d.step_for(id);
+                    self.drag = Drag::Width { id, from, pushed: true };
+                }
+                d.drag_width(id, p);
+            }
+            Drag::Select { from } => {
+                // (a press that does not move keeps the word a double click took)
+                if dist(p, from) >= CLICK_PX * unit
+                    && let Some(pos) = d.text_position(p)
+                {
+                    d.move_caret(|e| e.set_caret(pos, true));
+                }
+            }
+            Drag::Area { start } => {
+                let p = clamp_into(p, &d.sel);
+                let end = if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p };
+                let r = FRect::from_pts((start.0.round(), start.1.round()), (end.0.round(), end.1.round()));
+                d.area = (r.width() >= CLICK_PX * unit && r.height() >= CLICK_PX * unit).then_some(r);
+            }
             Drag::Draw { start } => {
                 let p = clamp_into(p, &d.sel);
                 let Some(draft) = d.draft.as_mut() else { return };
@@ -142,13 +252,14 @@ impl Gesture {
                     Kind::Arrow { b, .. } | Kind::Line { b, .. } => *b = if shift { constrain_line(start, p) } else { p },
                     Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) => *r = boxed(p),
                     Kind::Censor { r, .. } => *r = boxed(p),
-                    Kind::Pencil(v) | Kind::Marker(v) => {
+                    Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => {
                         if shift {
                             *v = vec![start, constrain_line(start, p)];
                         } else if v.last().is_none_or(|l| dist(*l, p) >= unit) {
                             v.push(p);
                         }
                     }
+                    Kind::Lens { at } => *at = p,
                     Kind::Number { at, arrow, .. } => {
                         let target = if shift { constrain_line(start, p) } else { p };
                         *arrow = if dist(*at, target) >= draft.width + CLICK_PX * unit { Some(target) } else { None };
@@ -160,6 +271,13 @@ impl Gesture {
                 let p = clamp_into(p, &d.sel);
                 d.crop_draft = Some(FRect::from_pts(start, if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p }));
             }
+            Drag::Fill { start } => {
+                let p = clamp_into(p, &d.sel);
+                d.fill_draft = (dist(start, p) >= CLICK_PX * unit).then(|| {
+                    let end = if shift { clamp_into(constrain_square(start, p), &d.sel) } else { p };
+                    FRect::from_pts((start.0.round(), start.1.round()), (end.0.round(), end.1.round()))
+                });
+            }
             Drag::MoveItem { id, from, orig, pushed, .. } => {
                 let delta = (p.0 - from.0, p.1 - from.1);
                 if !pushed && dist(p, from) < CLICK_PX * unit {
@@ -169,6 +287,7 @@ impl Gesture {
                     d.push_undo();
                     self.drag = Drag::MoveItem { id, from, orig: orig.clone(), pushed: true, was_selected: false };
                 }
+                let delta = d.keep_inside(&orig, delta);
                 d.replace_item(id, orig.moved(delta));
             }
             Drag::GripItem { id, grip, orig, pushed } => {
@@ -206,11 +325,13 @@ impl Gesture {
 
     pub fn released(&mut self, d: &mut Doc, p: PtF, shift: bool) -> Done {
         self.moved(d, p, shift);
-        let unit = d.unit;
+        let unit = d.reach_unit();
         let drag = std::mem::replace(&mut self.drag, Drag::Idle);
         match drag {
             Drag::Idle => Done::Nothing,
             Drag::Pick => Done::Pick(p),
+            Drag::Fill { start } => Done::Fill { from: start, within: d.fill_draft.take() },
+            Drag::Area { .. } | Drag::Lift { .. } => Done::Nothing,
             Drag::Draw { .. } => {
                 let Some(item) = d.draft.take() else { return Done::Nothing };
                 if big_enough(&item, unit) {
@@ -237,16 +358,28 @@ impl Gesture {
                 }
                 if pushed { Done::Changed } else { Done::Nothing }
             }
-            Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
+            Drag::Select { .. } => Done::Nothing,
+            Drag::Width { pushed, .. } | Drag::GripItem { pushed, .. } | Drag::ResizeSel { pushed, .. } | Drag::MoveSel { pushed, .. } => {
                 if pushed { Done::Changed } else { Done::Nothing }
             }
         }
+    }
+
+    /// Whether the area's rectangle is being dragged out.
+    pub fn choosing_area(&self) -> bool {
+        matches!(self.drag, Drag::Area { .. })
+    }
+
+    /// Whether a piece is being moved.
+    pub fn moving_piece(&self, d: &Doc) -> bool {
+        matches!(&self.drag, Drag::MoveItem { id, pushed: true, .. } if d.item(*id).is_some_and(|i| matches!(i.kind, Kind::Piece { .. })))
     }
 
     /// The button was let go somewhere that is not ours, or Escape came: whatever was being shaped is dropped.
     pub fn abort(&mut self, d: &mut Doc) {
         d.draft = None;
         d.crop_draft = None;
+        d.fill_draft = None;
         self.drag = Drag::Idle;
     }
 }
@@ -258,6 +391,7 @@ fn big_enough(it: &Item, unit: f32) -> bool {
         Kind::Arrow { a, b } | Kind::Line { a, b } => dist(*a, *b) >= min,
         Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) | Kind::Censor { r, .. } => r.width() >= min && r.height() >= min,
         Kind::Pencil(v) | Kind::Marker(v) => v.len() >= 2,
+        // (a click of the eraser rubs out a dot)
         _ => true,
     }
 }
@@ -406,17 +540,17 @@ mod tests {
         d.tool = Tool::Text;
         g.press(&mut d, (200., 200.), false);
         g.released(&mut d, (200., 200.), false);
-        let id = d.editing.expect("typing");
+        let id = d.editing().expect("typing");
         d.type_text("hello");
         // a click elsewhere ends it and starts another
         g.press(&mut d, (400., 350.), false);
         g.released(&mut d, (400., 350.), false);
-        assert_ne!(d.editing, Some(id));
+        assert_ne!(d.editing(), Some(id));
         d.finish_edit();
         assert_eq!(d.items.len(), 1, "the empty one is gone");
         // clicking the text edits it
         g.press(&mut d, (205., 205.), false);
-        assert_eq!(d.editing, Some(id));
+        assert_eq!(d.editing(), Some(id));
     }
 
     #[test]
@@ -452,7 +586,7 @@ mod tests {
         g.moved(&mut d, (204., 250.), false);
         assert!(matches!(d.draft.as_ref().map(|i| &i.kind), Some(Kind::Number { arrow: None, .. })));
         assert_eq!(g.released(&mut d, (204., 250.), false), Done::Changed);
-        assert_eq!(d.items[1].kind, Kind::Number { at: (200., 250.), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+        assert_eq!(d.items[1].kind, Kind::number((200., 250.), 2, None));
 
         // Escape/abort during drag does not increment next_number
         assert_eq!(d.next_number(), 3);
@@ -471,6 +605,28 @@ mod tests {
         g.press(&mut d, (222., 233.), false);
         assert_eq!(g.released(&mut d, (224., 235.), false), Done::Pick((224., 235.)));
         assert!(d.items.is_empty() && !d.can_undo());
+    }
+
+    #[test]
+    fn the_fill_tool_tells_a_click_from_a_box() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Fill;
+        g.press(&mut d, (120.0, 120.0), false);
+        assert_eq!(g.released(&mut d, (120.0, 120.0), false), Done::Fill { from: (120.0, 120.0), within: None });
+        g.press(&mut d, (120.0, 120.0), false);
+        g.moved(&mut d, (150.0, 130.0), false);
+        assert!(d.fill_draft.is_some());
+        let Done::Fill { from, within: Some(r) } = g.released(&mut d, (150.0, 130.0), true) else { panic!() };
+        assert_eq!((from, r.width(), r.height()), ((120.0, 120.0), 30.0, 30.0), "Shift squares it");
+        assert!(d.fill_draft.is_none());
+        g.press(&mut d, (120.0, 120.0), false);
+        g.moved(&mut d, (150.0, 150.0), false);
+        g.abort(&mut d);
+        assert!(d.fill_draft.is_none() && !g.active());
+        // a straight drag is an empty box, never a click (which would fill the whole connected area)
+        g.press(&mut d, (120.0, 120.0), false);
+        let Done::Fill { within: Some(r), .. } = g.released(&mut d, (200.0, 120.0), false) else { panic!() };
+        assert_eq!(r.height(), 0.0);
     }
 
     #[test]
@@ -498,15 +654,110 @@ mod tests {
         g.press(&mut d, (200., 200.), false);
         assert_eq!(g.released(&mut d, (200., 200.), false), Done::Nothing);
         assert_eq!(d.selected, Some(id));
-        assert_eq!(d.editing, None);
+        assert_eq!(d.editing(), None);
 
         // second click on already-selected marker enters label edit mode
         g.press(&mut d, (200., 200.), false);
         assert_eq!(g.released(&mut d, (200., 200.), false), Done::Nothing);
-        assert_eq!(d.editing, Some(id));
+        assert_eq!(d.editing(), Some(id));
         d.type_text("Step one");
         d.finish_edit();
         let Kind::Number { label, .. } = &d.item(id).unwrap().kind else { panic!() };
         assert_eq!(label, "Step one");
     }
+
+    /// A text with a few words, being typed, with the text tool.
+    fn typing(d: &mut Doc) -> u32 {
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.edit(|e| e.paste("hello world again"));
+        id
+    }
+
+    #[test]
+    fn a_click_inside_the_text_being_typed_places_the_caret_and_a_drag_selects() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        let id = typing(&mut d);
+        let b = d.item(id).unwrap().bounds();
+        let mid = (b.t + b.b) / 2.0;
+        g.press(&mut d, (b.l + 1.0, mid), false);
+        g.released(&mut d, (b.l + 1.0, mid), false);
+        assert_eq!(d.editing(), Some(id), "typing goes on");
+        assert_eq!(d.editor().unwrap().caret(), 0);
+        drag(&mut g, &mut d, (b.l + 1.0, mid), (b.r - 1.0, mid), false);
+        assert_eq!(d.editor().unwrap().selected(), "hello world again");
+        g.press(&mut d, (b.l + 1.0, mid), false);
+        g.released(&mut d, (b.l + 1.0, mid), false);
+        g.press(&mut d, (b.r - 1.0, mid), true);
+        g.released(&mut d, (b.r - 1.0, mid), true);
+        assert_eq!(d.editor().unwrap().selected(), "hello world again", "Shift+click extends");
+        g.press_counted(&mut d, (b.l + 4.0, mid), false, 2);
+        g.released(&mut d, (b.l + 4.0, mid), false);
+        assert_eq!(d.editor().unwrap().selected(), "hello", "a double click takes the word, also after the release");
+        g.press(&mut d, (b.l + 1.0, b.b + 60.0), false);
+        assert_ne!(d.editing(), Some(id), "a press outside ends it");
+    }
+
+    #[test]
+    fn the_width_grip_wraps_the_text_and_is_one_step() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        let id = typing(&mut d);
+        d.finish_edit();
+        d.tool = Tool::Select;
+        d.selected = Some(id);
+        let b = d.item(id).unwrap().bounds();
+        let grip = d.item(id).unwrap().grips()[0].1;
+        let steps = d.undo_depth();
+        assert_eq!(drag(&mut g, &mut d, grip, (b.l + 70.0, grip.1), false), Done::Changed);
+        let narrow = d.item(id).unwrap().bounds();
+        assert!(narrow.width() < 70.0 && narrow.height() > b.height(), "{narrow:?}");
+        assert_eq!(d.undo_depth(), steps + 1);
+        d.undo();
+        assert_eq!(d.item(id).unwrap().bounds(), b);
+    }
+
+    #[test]
+    fn the_grip_of_a_text_being_typed_keeps_the_typing_and_works_at_the_snips_edge() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.edit(|e| e.paste(&"wide words ".repeat(20)));
+        let right = d.sel_f().r;
+        let b = d.item(id).unwrap().bounds();
+        d.drag_width(id, (right + 100.0, b.t));
+        let b = d.item(id).unwrap().bounds();
+        assert!((b.r + d.item(id).unwrap().width * 0.35 - right).abs() < 0.01, "no wider than the snip, with room for a background");
+        let grip = d.item(id).unwrap().grips()[0].1;
+        drag(&mut g, &mut d, grip, (right - 150.0, grip.1), false);
+        assert_eq!(d.editing(), Some(id));
+        assert_eq!(d.sel_f().r, right, "the snip was not resized");
+        assert!(d.item(id).unwrap().bounds().r < right - 100.0);
+        // filled and as wide as it goes, the grip is still on the snip
+        d.toggle_background();
+        d.drag_width(id, (right + 100.0, b.t));
+        assert!(d.item(id).unwrap().grips()[0].1.0 <= right + 0.01);
+        assert!(d.item(id).unwrap().bounds().r <= right + 0.01);
+    }
+
+
+    #[test]
+    fn a_double_click_on_nothing_typed_yet_is_harmless() {
+        let (mut d, mut g) = (doc(), Gesture::default());
+        d.tool = Tool::Text;
+        for clicks in [1, 2] {
+            g.press_counted(&mut d, (200., 200.), false, clicks);
+            g.released(&mut d, (200., 200.), false);
+        }
+        assert_eq!(d.editor().unwrap().text(), "");
+        assert_eq!(d.items.len(), 1);
+        d.finish_edit();
+        d.tool = Tool::Number;
+        drag(&mut g, &mut d, (300., 300.), (300., 300.), false);
+        let id = d.items[0].id;
+        d.edit_text(id);
+        let at = d.item(id).unwrap().grips().first().map_or((320., 300.), |g| g.1);
+        g.press_counted(&mut d, at, false, 2);
+        g.released(&mut d, at, false);
+    }
+
 }

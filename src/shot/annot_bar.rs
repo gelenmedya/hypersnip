@@ -22,6 +22,12 @@ pub enum BarAction {
     Size(usize),
     Censor(CensorMode),
     ToggleConnectSteps,
+    ToggleBackground,
+    /// A button of the style strip (drawn by the overlay, beside the text).
+    Style(crate::annot::markup::Button),
+    Cut,
+    CopyPiece,
+    Paste,
     Undo,
     Redo,
     Copy,
@@ -35,6 +41,7 @@ pub enum BarAction {
 fn tool_icon(t: Tool) -> IconName {
     match t {
         Tool::Select => IconName::MousePointer2,
+        Tool::Area => IconName::SquareDashed,
         Tool::Arrow => IconName::ArrowUpRight,
         Tool::Line => IconName::Minus,
         Tool::Rect => IconName::Square,
@@ -44,6 +51,9 @@ fn tool_icon(t: Tool) -> IconName {
         Tool::Marker => IconName::Highlighter,
         Tool::Number => IconName::Hash,
         Tool::Censor => IconName::EyeOff,
+        Tool::Eraser => IconName::Eraser,
+        Tool::Fill => IconName::PaintRoller,
+        Tool::Lens => IconName::ZoomIn,
         Tool::Spotlight => IconName::Lightbulb,
         Tool::Crop => IconName::Crop,
         Tool::Picker => IconName::Pipette,
@@ -137,11 +147,15 @@ impl Render for AnnotBarView {
         let (look, surface) = bar::look_of(cx);
         let c = Colors::of(&look);
         let fill = self.popup.fill(&look, surface);
-        let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo) = {
+        let background = self.state.read(cx).annot.as_ref().and_then(|a| a.doc.background_shown());
+        let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo, can_take, can_paste) = {
             let st = self.state.read(cx);
             match st.annot.as_ref() {
-                Some(a) => (a.doc.tool, a.doc.color, a.doc.custom, a.doc.size, a.doc.censor, a.doc.connect_steps, a.doc.can_undo(), a.doc.can_redo()),
-                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, false, false, false),
+                Some(a) => {
+                    let d = &a.doc;
+                    (d.tool, d.color, d.custom, d.size, d.censor, d.connect_steps, d.can_undo(), d.can_redo(), d.area.is_some() || d.selected_piece().is_some(), d.clip.is_some())
+                }
+                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, false, false, false, false, false),
             }
         };
         let accent_rgb = {
@@ -161,6 +175,18 @@ impl Render for AnnotBarView {
         }
         if tool == Tool::Number {
             tools = tools.child(sep(&c)).child(icon_button("annot-connect-steps", IconName::ArrowUpRight, text::number_connect_tip().into(), connect_steps, true, &c, BarAction::ToggleConnectSteps, cx));
+        }
+
+        if let Some(on) = background {
+            tools = tools.child(sep(&c)).child(icon_button("annot-background", IconName::RectangleHorizontal, text::background_tip().into(), on, true, &c, BarAction::ToggleBackground, cx));
+        }
+
+        if tool == Tool::Area {
+            tools = tools
+                .child(sep(&c))
+                .child(icon_button("annot-cut", IconName::Scissors, text::cut_tip().into(), false, can_take, &c, BarAction::Cut, cx))
+                .child(icon_button("annot-copy-piece", IconName::ClipboardCopy, text::copy_piece_tip().into(), false, can_take, &c, BarAction::CopyPiece, cx))
+                .child(icon_button("annot-paste", IconName::ClipboardPaste, text::paste_tip().into(), false, can_paste, &c, BarAction::Paste, cx));
         }
 
         let mut colours = h_flex().gap(px(1.)).items_center();

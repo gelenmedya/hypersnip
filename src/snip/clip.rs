@@ -9,6 +9,8 @@
 //! overlay's windows: those close the moment the snip is taken, while the write runs on a worker thread). The data is handed over
 //! rendered (no delayed rendering), so it stays on the clipboard after the window is destroyed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use super::encode::Formats;
@@ -253,11 +255,165 @@ pub fn write_text(text: &str) -> Result<(), String> {
     }
 }
 
+// ---- the text tool's copy and paste --------------------------------------------------------------------------------------------
+
+/// The most characters one paste inserts.
+pub const PASTE_MAX: usize = 10_000;
+
+/// Clipboard text as the text tool takes it: one kind of line break (spaces in a one-line label), tabs as spaces, no other control
+/// characters, cut to [`PASTE_MAX`].
+pub fn clean_text(raw: &str, single_line: bool) -> String {
+    let lines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    lines
+        .chars()
+        .filter_map(|c| match c {
+            '\n' if single_line => Some(' '),
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c => (!c.is_control()).then_some(c),
+        })
+        .take(PASTE_MAX)
+        .collect()
+}
+
+/// Copies and pastes take turns, in the order they were asked for: each on a thread of its own, and a paste straight after a copy
+/// sees what was copied.
+struct Turns {
+    asked: AtomicU64,
+    done: Mutex<u64>,
+    changed: Condvar,
+}
+
+static TURNS: Turns = Turns { asked: AtomicU64::new(0), done: Mutex::new(0), changed: Condvar::new() };
+/// A clipboard call that hangs holds back the ones after it no longer than this.
+const TURN_WAIT: Duration = Duration::from_secs(3);
+
+impl Turns {
+    /// Waits until the write with number `ticket` is over.
+    fn wait_for(&self, ticket: u64) -> std::sync::MutexGuard<'_, u64> {
+        let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        self.changed.wait_timeout_while(done, TURN_WAIT, |done| *done < ticket).unwrap_or_else(|p| p.into_inner()).0
+    }
+
+    /// Runs `write` after every earlier one; left out when a later one has already been done (the last copy wins).
+    fn write(&self, ticket: u64, write: impl FnOnce()) {
+        drop(self.wait_for(ticket.saturating_sub(1)));
+        let newer_done = *self.done.lock().unwrap_or_else(|p| p.into_inner()) >= ticket;
+        if !newer_done {
+            write();
+        }
+        let mut done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        *done = (*done).max(ticket);
+        self.changed.notify_all();
+    }
+}
+
+/// Puts text on the clipboard. Returns at once; the write runs on its own thread.
+pub fn copy_text(text: String) {
+    let ticket = TURNS.asked.fetch_add(1, Ordering::AcqRel) + 1;
+    drop(crate::blocking::run("snip-text-copy", move || {
+        TURNS.write(ticket, || {
+            #[cfg(debug_assertions)]
+            if crate::testhook::no_clipboard() {
+                *TEST_TEXT.lock().unwrap_or_else(|p| p.into_inner()) = text;
+                return;
+            }
+            if let Err(e) = write_text(&text) {
+                log::warn!("snip: the text was not copied: {e}");
+            }
+        });
+    }));
+}
+
+/// The clipboard's plain text, cleaned ([`clean_text`]); `None` when there is none. Read on its own thread, after the copies asked
+/// for before.
+pub fn paste_text(single_line: bool) -> impl std::future::Future<Output = Option<String>> {
+    let after = TURNS.asked.load(Ordering::Acquire);
+    let read = crate::blocking::run("snip-text-paste", move || {
+        drop(TURNS.wait_for(after));
+        #[cfg(debug_assertions)]
+        if crate::testhook::no_clipboard() {
+            return Some(clean_text(&TEST_TEXT.lock().unwrap_or_else(|p| p.into_inner()), single_line));
+        }
+        read_text().map(|t| clean_text(&t, single_line))
+    });
+    async move { read.await.flatten().filter(|t| !t.is_empty()) }
+}
+
+/// What stands in for the clipboard's text in a scripted run.
+#[cfg(debug_assertions)]
+static TEST_TEXT: Mutex<String> = Mutex::new(String::new());
+
+/// `CF_UNICODETEXT`, when there is any. Blocking.
+fn read_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let mut opened = false;
+    for _ in 0..OPEN_TRIES {
+        // SAFETY: no owner window is needed to read
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(OPEN_PAUSE);
+    }
+    if !opened {
+        log::warn!("snip: the clipboard could not be opened for reading");
+        return None;
+    }
+    // SAFETY: the clipboard is open; the handle stays the system's, its memory is read within its size and unlocked again
+    let text = unsafe {
+        GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
+            let h = HGLOBAL(h.0);
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let all = std::slice::from_raw_parts(p, GlobalSize(h) / size_of::<u16>());
+            let len = all.iter().position(|&u| u == 0).unwrap_or(all.len());
+            // (no more is looked at than could be inserted)
+            let text = String::from_utf16_lossy(&all[..len.min(PASTE_MAX * 4)]);
+            let _ = GlobalUnlock(h);
+            Some(text)
+        })
+    };
+    // SAFETY: opened above
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snip::encode::Formats;
     use crate::snip::frame::Frame;
+
+    #[test]
+    fn pasted_text_is_cleaned_and_cut() {
+        assert_eq!(clean_text("one\r\ntwo\rthree\n", false), "one\ntwo\nthree\n");
+        assert_eq!(clean_text("Click\r\nhere", true), "Click here");
+        assert_eq!(clean_text("a\tb\u{0}c\u{7}\u{1b}d", false), "a bcd");
+        assert_eq!(clean_text(&"ä".repeat(PASTE_MAX + 5), false).chars().count(), PASTE_MAX);
+    }
+
+    #[test]
+    fn copies_are_written_in_the_order_asked_for() {
+        let turns = Turns { asked: AtomicU64::new(0), done: Mutex::new(0), changed: Condvar::new() };
+        let written = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let (turns, written) = (&turns, &written);
+            s.spawn(move || turns.write(2, || written.lock().unwrap().push(2)));
+            std::thread::sleep(Duration::from_millis(30));
+            s.spawn(move || turns.write(1, || written.lock().unwrap().push(1)));
+        });
+        assert_eq!(*written.lock().unwrap(), vec![1, 2]);
+        turns.write(1, || panic!("an older copy after a newer one is left out"));
+    }
 
     /// Records the calls; fails the steps it is told to.
     #[derive(Default)]

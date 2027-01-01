@@ -330,8 +330,9 @@ fn record_and_keep(region: Rect, seconds: u8, progress: Arc<Progress>, settings:
         let rec = gif::record(region, u32::from(seconds), progress, file)?;
         log::info!("gif: {} frames in {:.1} s ({} skipped)", rec.frames, rec.seconds, rec.skipped);
         let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-        let folder = settings.save_folder().ok_or("no folder to save the GIF in")?;
-        let path = crate::snip::save::save_file(&folder, &bytes, text::recording_name(), "gif", &crate::snip::save::local_time()).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let now = crate::snip::save::local_time();
+        let folder = settings.target_folder(&now).ok_or("no folder to save the GIF in")?;
+        let path = crate::snip::save::save_file(&folder, &bytes, text::recording_name(), "gif", &now).map_err(|e| format!("{}: {e}", folder.display()))?;
         let own = keep_for_clipboard(&tmp, &path).unwrap_or_else(|e| {
             log::warn!("gif: the clipboard gets the saved file: {e}");
             path.clone()

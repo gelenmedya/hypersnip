@@ -8,6 +8,13 @@
 //! scale of the monitor the snip began on, and the three sizes of the tool bar are multiples of it, so a stroke looks the same size on
 //! the screen it was drawn on and is exactly that many pixels in the file.
 
+use super::edit::Editor;
+use super::input::Move;
+use super::markup::{self, Button};
+use super::text_layout::{self, Layout, Setting};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::rect::Rect;
 
 pub type PtF = (f32, f32);
@@ -84,6 +91,8 @@ pub const STANDARD: [Color; 8] = [
 pub enum Tool {
     #[default]
     Select,
+    /// A rectangle of the picture to cut, copy or move.
+    Area,
     Arrow,
     Line,
     Rect,
@@ -93,6 +102,10 @@ pub enum Tool {
     Marker,
     Number,
     Censor,
+    Lens,
+    Eraser,
+    /// A background in a new colour, what stands on it left in place.
+    Fill,
     Spotlight,
     Crop,
     Picker,
@@ -100,13 +113,13 @@ pub enum Tool {
 
 impl Tool {
     /// The bar's order.
-    pub const ALL: [Tool; 13] =
-        [Tool::Select, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Spotlight, Tool::Crop, Tool::Picker];
+    pub const ALL: [Tool; 17] = [Tool::Select, Tool::Area, Tool::Arrow, Tool::Line, Tool::Rect, Tool::Ellipse, Tool::Text, Tool::Pencil, Tool::Marker, Tool::Number, Tool::Censor, Tool::Lens, Tool::Eraser, Tool::Fill, Tool::Spotlight, Tool::Crop, Tool::Picker];
 
     /// The single letter that picks it.
     pub fn letter(self) -> char {
         match self {
             Tool::Select => 'S',
+            Tool::Area => 'X',
             Tool::Arrow => 'A',
             Tool::Line => 'L',
             Tool::Rect => 'R',
@@ -116,6 +129,9 @@ impl Tool {
             Tool::Marker => 'M',
             Tool::Number => 'N',
             Tool::Censor => 'B',
+            Tool::Eraser => 'E',
+            Tool::Fill => 'F',
+            Tool::Lens => 'G',
             Tool::Spotlight => 'H',
             Tool::Crop => 'C',
             Tool::Picker => 'I',
@@ -136,19 +152,333 @@ pub enum CensorMode {
     Solid,
 }
 
+/// The pixels of a piece cut or copied out of the picture, BGRA, top row first. Shared (items are cloned at every paint and every
+/// undo step) and told apart by `id`, so comparing two items never compares pictures.
+#[derive(Debug)]
+pub struct Bitmap {
+    pub id: u64,
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Arc<Bitmap> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Bitmap { id: NEXT.fetch_add(1, Ordering::Relaxed), w, h, bgra })
+    }
+}
+
+impl PartialEq for Bitmap {
+    fn eq(&self, o: &Bitmap) -> bool {
+        self.id == o.id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Arrow { a: PtF, b: PtF },
     Line { a: PtF, b: PtF },
     Rect(FRect),
     Ellipse(FRect),
-    /// `at` is the top-left of the text's box; `ext` its measured size.
-    Text { at: PtF, text: String, ext: (f32, f32) },
+    /// `at` is the top-left of the letters' box. `width`: lines wrap there; with `fixed` (the user dragged it) the box is that wide,
+    /// else it is as wide as its lines. `md` and `bg`: markdown and the filled background, as chosen when it was made. `layout` is
+    /// derived from the others (see [`Item::relayout`]).
+    Text { at: PtF, text: String, width: f32, fixed: bool, md: bool, bg: bool, layout: Arc<Layout> },
     Pencil(Vec<PtF>),
     Marker(Vec<PtF>),
-    Number { at: PtF, n: u32, arrow: Option<PtF>, label: String, label_ext: (f32, f32) },
+    Number { at: PtF, n: u32, arrow: Option<PtF>, label: String, md: bool, layout: Arc<Layout> },
     Censor { r: FRect, mode: CensorMode },
     Spotlight(FRect),
+    /// A piece of the picture, pasted or moved; `at` is its top-left in whole pixels.
+    Piece { at: PtF, bitmap: Arc<Bitmap> },
+    /// What a cut leaves: the item's colour over the rectangle.
+    Fill(FRect),
+    /// The eraser's stroke, in the item's colour, `width` wide.
+    Erase(Vec<PtF>),
+    /// A magnifying glass: a disc of radius `width` around `at` that shows what lies under its middle, [`LENS_ZOOM`] times as large,
+    /// with a ring in the item's colour.
+    Lens { at: PtF },
+    /// A background recoloured: only the pixels of `bitmap` with an alpha are laid over the picture, its top-left at `at`.
+    Recolour { at: PtF, bitmap: Arc<Bitmap> },
+}
+
+impl Kind {
+    /// A text that wraps at `width`; [`Doc::new_item`] gives it the document's markdown and background choice.
+    pub fn text(at: PtF, text: &str, width: f32) -> Kind {
+        Kind::Text { at, text: text.to_string(), width, fixed: false, md: false, bg: false, layout: Arc::default() }
+    }
+
+    /// A numbered marker without a label.
+    pub fn number(at: PtF, n: u32, arrow: Option<PtF>) -> Kind {
+        Kind::Number { at, n, arrow, label: String::new(), md: false, layout: Arc::default() }
+    }
+
+    /// What hides or replaces a part of the picture. A magnifying glass reads the picture with all of these applied, the later ones
+    /// too: enlarged, a part of what was hidden would otherwise show beside it.
+    pub fn hides(&self) -> bool {
+        matches!(self, Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Recolour { .. })
+    }
+
+    /// Pieces, fills, eraser strokes and magnifying glasses change the picture itself: they cover whatever was there before them.
+    pub fn covers(&self) -> bool {
+        matches!(self, Kind::Piece { .. } | Kind::Fill(_) | Kind::Erase(_) | Kind::Lens { .. })
+    }
+
+    /// Part of the picture itself, not a drawing on it. (A censor and a background fill do not cover: they go under the drawings.)
+    pub fn is_picture(&self) -> bool {
+        self.covers() || matches!(self, Kind::Censor { .. } | Kind::Recolour { .. })
+    }
+}
+
+/// The order the items are drawn in, on the screen and in the file: the order they were made in, except that a censor goes under the
+/// drawings, but never under a piece, a fill or an eraser stroke made before it (a pasted piece could otherwise not be censored).
+///
+/// A background fill is a stencil of the picture of its time, so everything up to the last one is drawn exactly as it stands in the
+/// list ([`Doc::recolour`] put it in order). What that lifted over the fill may be older than a cover that stayed below: a censor made
+/// after such a cover hid those drawings before the fill (the ids tell), so it still goes over them.
+pub fn paint_order<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
+    let items: Vec<&Item> = items.into_iter().collect();
+    let filled = filled_len(&items);
+    let mut out = items[..filled].to_vec();
+    let mut censor_at = filled;
+    for it in &items[filled..] {
+        if matches!(it.kind, Kind::Censor { .. }) {
+            if let Some(cover) = last_cover_before(items.iter().copied(), it.id)
+                && let Some(last) = out[censor_at..].iter().rposition(|i| i.id <= cover)
+            {
+                censor_at += last + 1;
+            }
+            out.insert(censor_at, it);
+            censor_at += 1;
+        } else {
+            out.push(it);
+            if it.kind.covers() {
+                censor_at = out.len();
+            }
+        }
+    }
+    out
+}
+
+/// How many of `items` are at or before the last background fill.
+fn filled_len(items: &[&Item]) -> usize {
+    items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. })).map_or(0, |i| i + 1)
+}
+
+/// The id of the newest cover that is older than the item `id` (ids count up as items are made).
+fn last_cover_before<'a>(items: impl IntoIterator<Item = &'a Item>, id: u32) -> Option<u32> {
+    items.into_iter().filter(|i| i.kind.covers() && i.id < id).map(|i| i.id).max()
+}
+
+/// The items in two parts for a new background fill, each in [`paint_order`]: what is part of the picture and is filled with it, and
+/// what goes on top of the fill. Drawings and magnifying glasses go on top, over covers and censors they do not touch; one that
+/// something painted later and staying below touches stays too, or what was hidden of it would come back. An arrow between markers
+/// that is cut that way keeps both its markers below, and then counts as one that stays.
+pub fn split_for_fill<'a>(items: &'a [Item], links: &[Link]) -> (Vec<&'a Item>, Vec<&'a Item>) {
+    let order = paint_order(items);
+    let filled = filled_len(&order);
+    let spotlight = |i: &Item| matches!(i.kind, Kind::Spotlight(_));
+    let mut stays: Vec<bool> = order.iter().enumerate().map(|(ix, i)| !spotlight(i) && (ix < filled || (i.kind.is_picture() && !matches!(i.kind, Kind::Lens { .. })))).collect();
+    let shapes: Vec<Vec<Part>> = order.iter().map(|i| parts_of(i)).collect();
+    // (one that stays may hold what it lies on: until nothing more does)
+    loop {
+        let mut more = false;
+        for ix in (0..order.len()).rev() {
+            if !stays[ix] && !spotlight(order[ix]) && (ix + 1..order.len()).any(|k| stays[k] && touch(&shapes[ix], &shapes[k])) {
+                stays[ix] = true;
+                more = true;
+            }
+        }
+        for (at, link) in place_links(links, &order) {
+            let ends: Vec<usize> = (0..order.len()).filter(|k| order[*k].id == link.from || order[*k].id == link.to).collect();
+            let shape = arrow_parts(link.start, link.end, link.width);
+            if !ends.iter().all(|k| stays[*k]) && (at..order.len()).any(|k| stays[k] && !ends.contains(&k) && touch(&shape, &shapes[k])) {
+                ends.iter().for_each(|k| stays[*k] = true);
+                more = true;
+            }
+            if ends.iter().all(|k| stays[*k]) {
+                for k in 0..at {
+                    if !stays[k] && !spotlight(order[k]) && touch(&shapes[k], &shape) {
+                        stays[k] = true;
+                        more = true;
+                    }
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let (under, over): (Vec<_>, Vec<_>) = order.into_iter().zip(stays).partition(|(_, stays)| *stays);
+    let items = |part: Vec<(&'a Item, bool)>| part.into_iter().map(|(i, _)| i).collect();
+    (items(under), items(over))
+}
+
+/// Makes a background fill's pixels (BGRA, `w` wide, the top-left at `at`) clear where a magnifying glass of `under`, the lower part of
+/// [`split_for_fill`], is drawn. Such a glass stays live under the fill: pixels taken from it would go on showing, enlarged, what is
+/// hidden under its middle later. Returns whether the fill still changes anything.
+pub fn clear_glasses(bgra: &mut [u8], w: u32, at: PtF, under: &[&Item]) -> bool {
+    let glasses = || under.iter().filter_map(|i| if let Kind::Lens { at } = i.kind { Some((at, i.width + lens_ring(i.width) / 2.0 + 1.0)) } else { None });
+    let mut changes = false;
+    for (i, p) in bgra.chunks_exact_mut(4).enumerate().filter(|(_, p)| p[3] != 0) {
+        let (x, y) = (at.0 + (i % w as usize) as f32 + 0.5, at.1 + (i / w as usize) as f32 + 0.5);
+        if glasses().any(|(c, r)| (x - c.0).powi(2) + (y - c.1).powi(2) <= r * r) {
+            p[3] = 0;
+        } else {
+            changes = true;
+        }
+    }
+    changes
+}
+
+/// Where in [`paint_order`] each arrow between numbered markers goes (before the item at the index): under the markers, but over what
+/// changed the picture before the later of its two markers was made, so that only what covers the picture after that covers the arrow
+/// too. An arrow with a marker that is not in `order` is left out.
+pub fn place_links(links: &[Link], order: &[&Item]) -> Vec<(usize, Link)> {
+    let Some(first) = order.iter().filter(|i| matches!(i.kind, Kind::Number { .. })).map(|i| i.id).min() else { return Vec::new() };
+    let place = |id: u32| order.iter().position(|i| i.id == id);
+    let at = |l: &Link| {
+        let later = place(l.from)?.max(place(l.to)?);
+        // (and over the drawings that are older than such a cover or than all markers: a fill may have lifted them, so the ids tell)
+        let cover = last_cover_before(order.iter().copied(), order[later].id);
+        let over = |i: &&Item| i.kind.is_picture() || i.id < first || cover.is_some_and(|c| i.id <= c);
+        Some(order[..later].iter().rposition(over).map_or(0, |i| i + 1))
+    };
+    links.iter().filter_map(|l| Some((at(l)?, *l))).collect()
+}
+
+/// [`place_links`] for `part`, a part of `order` in the same order. The places come from the whole: a part alone does not tell what
+/// was covered when. An arrow with a marker that is not in the part is left out.
+pub fn place_links_in(links: &[Link], order: &[&Item], part: &[Item]) -> Vec<(usize, Link)> {
+    let has = |id: u32| part.iter().any(|i| i.id == id);
+    let placed = place_links(links, order).into_iter().filter(|(_, l)| has(l.from) && has(l.to));
+    placed.map(|(at, l)| (order[..at].iter().filter(|i| has(i.id)).count(), l)).collect()
+}
+
+/// A part of what an item paints, to tell whether two items touch: a stroke with round ends (its half width last), or a box.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    Stroke(PtF, PtF, f32),
+    Area(FRect),
+}
+
+impl Part {
+    fn bounds(&self) -> FRect {
+        match self {
+            Part::Stroke(a, b, half) => FRect::from_pts(*a, *b).inflate(*half),
+            Part::Area(r) => *r,
+        }
+    }
+}
+
+/// Whether two items may share a pixel, soft edges included (rather yes than no).
+fn touch(a: &[Part], b: &[Part]) -> bool {
+    const EDGE: f32 = 2.0;
+    let near = |p: &FRect, q: &FRect| p.l - EDGE <= q.r && q.l - EDGE <= p.r && p.t - EDGE <= q.b && q.t - EDGE <= p.b;
+    let b: Vec<(Part, FRect)> = b.iter().map(|p| (*p, p.bounds())).collect();
+    a.iter().any(|p| {
+        let box_p = p.bounds();
+        b.iter().any(|(q, box_q)| {
+            near(&box_p, box_q)
+                && match (p, q) {
+                    (Part::Area(_), Part::Area(_)) => true,
+                    (Part::Stroke(a, b, half), Part::Area(r)) | (Part::Area(r), Part::Stroke(a, b, half)) => {
+                        let c = [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)];
+                        r.contains(*a) || (0..4).any(|i| segment_gap(*a, *b, c[i], c[(i + 1) % 4]) <= half + EDGE)
+                    }
+                    (Part::Stroke(a, b, half), Part::Stroke(c, d, other)) => segment_gap(*a, *b, *c, *d) <= half + other + EDGE,
+                }
+        })
+    })
+}
+
+/// The distance between the segments `a`-`b` and `c`-`d`.
+fn segment_gap(a: PtF, b: PtF, c: PtF, d: PtF) -> f32 {
+    let side = |p: PtF, q: PtF, r: PtF| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+    if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+        return 0.0;
+    }
+    dist_to_segment(a, c, d).min(dist_to_segment(b, c, d)).min(dist_to_segment(c, a, b)).min(dist_to_segment(d, a, b))
+}
+
+fn arrow_parts(a: PtF, b: PtF, width: f32) -> Vec<Part> {
+    let s = arrow_shape(a, b, width);
+    let head = FRect::from_pts(s.tip, s.left).union(&FRect::from_pts(s.right, s.right));
+    vec![Part::Stroke(a, s.shaft_end, width / 2.0), Part::Area(head.inflate(width / 4.0))]
+}
+
+/// A freehand line as it is drawn: rounded through the middles of its segments (see `raster`), cut into straight pieces.
+fn freehand_parts(v: &[PtF], half: f32) -> Vec<Part> {
+    let line = |a: PtF, b: PtF| Part::Stroke(a, b, half);
+    let (Some(&first), Some(&last)) = (v.first(), v.last()) else { return Vec::new() };
+    if v.len() < 3 {
+        return vec![line(first, last)];
+    }
+    let mut out = Vec::new();
+    let mut from = first;
+    for w in v.windows(2).skip(1) {
+        let (bend, to) = (w[0], ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0));
+        let (start, off) = (from, (from.0 - 2.0 * bend.0 + to.0).hypot(from.1 - 2.0 * bend.1 + to.1));
+        // (so many pieces that none is further than half a pixel from the curve)
+        let n = (off / 2.0).sqrt().ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let t = k as f32 / n as f32;
+            let on = |a: f32, b: f32, c: f32| (1.0 - t) * (1.0 - t) * a + 2.0 * t * (1.0 - t) * b + t * t * c;
+            let p = (on(start.0, bend.0, to.0), on(start.1, bend.1, to.1));
+            out.push(line(from, p));
+            from = p;
+        }
+    }
+    out.push(line(from, last));
+    out
+}
+
+/// What the item paints.
+fn parts_of(it: &Item) -> Vec<Part> {
+    let half = it.width / 2.0;
+    match &it.kind {
+        Kind::Arrow { a, b } => arrow_parts(*a, *b, it.width),
+        Kind::Line { a, b } => vec![Part::Stroke(*a, *b, half)],
+        Kind::Rect(r) => {
+            let side = |l, t, r, b| Part::Area(FRect { l, t, r, b }.inflate(half));
+            vec![side(r.l, r.t, r.r, r.t), side(r.l, r.b, r.r, r.b), side(r.l, r.t, r.l, r.b), side(r.r, r.t, r.r, r.b)]
+        }
+        Kind::Ellipse(r) => {
+            const N: usize = 96;
+            let at = |i: usize| {
+                let a = i as f32 / N as f32 * std::f32::consts::TAU;
+                ((r.l + r.r + r.width() * a.cos()) / 2.0, (r.t + r.b + r.height() * a.sin()) / 2.0)
+            };
+            (0..N).map(|i| Part::Stroke(at(i), at(i + 1), half)).collect()
+        }
+        Kind::Pencil(v) | Kind::Erase(v) => freehand_parts(v, half),
+        Kind::Marker(v) => freehand_parts(v, half * MARKER_FACTOR),
+        // (a glyph may reach a little out of the measured box)
+        Kind::Text { .. } => vec![Part::Area(it.bounds().inflate(4.0))],
+        Kind::Number { at, arrow, label, layout, .. } => {
+            let mut parts = vec![match step_label_pill(*at, it.width, label, layout.width, false) {
+                Some(pill) => Part::Area(pill),
+                None => Part::Stroke(*at, *at, it.width),
+            }];
+            parts.extend(arrow.iter().flat_map(|tip| arrow_parts(*at, *tip, number_arrow_width(it.width))));
+            parts
+        }
+        Kind::Lens { at } => vec![Part::Stroke(*at, *at, it.width + lens_ring(it.width) / 2.0)],
+        Kind::Censor { .. } | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => vec![Part::Area(it.bounds())],
+        Kind::Spotlight(_) => Vec::new(),
+    }
+}
+
+/// Where in [`paint_order`] the spotlights' dim goes (before the item at this index; the length: after all): at the first spotlight, but
+/// over every piece, fill, eraser stroke, censor and background fill, so that what was moved afterwards is dimmed like the rest of the picture.
+pub fn dim_at(order: &[&Item]) -> Option<usize> {
+    let first = order.iter().position(|i| matches!(i.kind, Kind::Spotlight(_)))?;
+    let changed = order.iter().rposition(|i| i.kind.is_picture()).map_or(0, |i| i + 1);
+    // (what was made before a cover is dimmed with it, also when a fill lifted it: the ids tell)
+    let cover = order.iter().filter(|i| i.kind.covers()).map(|i| i.id).max();
+    let older = order.iter().rposition(|i| cover.is_some_and(|c| i.id <= c)).map_or(0, |i| i + 1);
+    Some(first.max(changed).max(older))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,19 +502,33 @@ pub fn number_arrow_width(radius: f32) -> f32 {
 }
 /// The marker (highlighter) is this many times wider than the stroke of the same size, and translucent.
 pub const MARKER_FACTOR: f32 = 4.0;
+/// How much larger a magnifying glass shows what is under it.
+pub const LENS_ZOOM: f32 = 2.0;
+/// The width of its ring, for a lens of this radius.
+pub fn lens_ring(radius: f32) -> f32 {
+    (radius * 0.04).max(2.0)
+}
+/// How far the picture can be zoomed while working on it.
+pub const ZOOM_MAX: f32 = 8.0;
 pub const MARKER_ALPHA: f32 = 0.38;
 /// How dark a spotlight dims what is outside it.
 pub const SPOTLIGHT_DIM: f32 = 0.6;
 /// The line height of text, in em.
 pub const LINE_HEIGHT: f32 = 1.25;
 
-/// The text's box: the widest line and the lines' height, from the em. The overlay and the export both place text by its top-left, so
-/// this only has to be right for the hit-test and the selection box; it is the system font's measure when that is available.
-pub fn text_extent(text: &str, em: f32) -> (f32, f32) {
-    let lines = text.split('\n').count().max(1) as f32;
-    let h = lines * em * LINE_HEIGHT;
-    let w = crate::annot::gdi_text::measure(text, em).unwrap_or_else(|| text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0) as f32 * em * 0.55);
-    (w.max(em * 0.5), h)
+/// How far the filled background reaches beyond the letters' box, in em: outwards, so switching it does not move them.
+pub const BACKGROUND_PAD: f32 = 0.35;
+/// How far outside its box a text's width grip sits, in em.
+const GRIP_OUT: f32 = 0.35;
+/// How strong the letters' colour is on the ground behind inline code.
+pub const CODE_GROUND: f32 = 0.16;
+
+/// `typing`: markdown signs are shown. `blocks`: headers and bullets count.
+fn lay_out(source: &str, em: f32, width: Option<f32>, md: bool, typing: bool, blocks: bool) -> Arc<Layout> {
+    let Some(mut gdi) = crate::annot::gdi_text::Gdi::new() else { return Arc::default() };
+    let set = Setting { em: em.round().max(1.0), width, markdown: md };
+    let lines = if md { markup::parse(source, typing, blocks) } else { markup::plain(source) };
+    Arc::new(text_layout::layout(source, &lines, set, &mut gdi))
 }
 
 /// The font size of a numbered marker's optional label, in device px.
@@ -194,13 +538,13 @@ pub fn step_label_font(radius: f32) -> f32 {
 
 /// The unified rounded capsule rect for a numbered marker with a label (or while editing its label).
 /// Returns `None` when the marker has no label and is not being edited.
-pub fn step_label_pill(at: PtF, radius: f32, label: &str, label_ext: (f32, f32), editing: bool) -> Option<FRect> {
+pub fn step_label_pill(at: PtF, radius: f32, label: &str, label_width: f32, editing: bool) -> Option<FRect> {
     if label.is_empty() && !editing {
         return None;
     }
     let pad_left = radius * 0.35;
     let pad_right = radius * 0.65;
-    let text_w = if label.is_empty() { step_label_font(radius) * 0.6 } else { label_ext.0 };
+    let text_w = if label.is_empty() { step_label_font(radius) * 0.6 } else { label_width };
     Some(FRect {
         l: at.0 - radius,
         t: at.1 - radius,
@@ -210,11 +554,25 @@ pub fn step_label_pill(at: PtF, radius: f32, label: &str, label_ext: (f32, f32),
 }
 
 impl Item {
+    /// Places a text's or a label's letters again: after its source, width or size changed, and when typing in it begins or ends
+    /// (the markdown signs show only while `typing`).
+    pub fn relayout(&mut self, typing: bool) {
+        let em = self.width;
+        match &mut self.kind {
+            Kind::Text { text, width, md, layout, .. } => *layout = lay_out(text, em, Some(*width), *md, typing, true),
+            Kind::Number { label, md, layout, .. } => {
+                *layout = if label.is_empty() { Arc::default() } else { lay_out(label, step_label_font(em), None, *md, typing, false) };
+            }
+            _ => {}
+        }
+    }
+
     /// The area the item covers, with its stroke (for the handles' box, hit-testing and the selection frame).
     pub fn bounds(&self) -> FRect {
         let pad = match &self.kind {
             Kind::Marker(_) => self.width * MARKER_FACTOR / 2.0,
-            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => 0.0,
+            Kind::Text { .. } | Kind::Number { .. } | Kind::Censor { .. } | Kind::Spotlight(_) | Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. } => 0.0,
+            Kind::Lens { .. } => lens_ring(self.width) / 2.0,
             _ => self.width / 2.0,
         };
         let pts = |v: &[PtF]| {
@@ -226,10 +584,17 @@ impl Item {
             Kind::Arrow { a, b } | Kind::Line { a, b } => FRect::from_pts(*a, *b),
             Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) => *r,
             Kind::Censor { r, .. } => *r,
-            Kind::Text { at, ext, .. } => FRect { l: at.0, t: at.1, r: at.0 + ext.0, b: at.1 + ext.1 },
-            Kind::Pencil(v) | Kind::Marker(v) => pts(v),
-            Kind::Number { at, arrow, label, label_ext, .. } => {
-                let disc = step_label_pill(*at, self.width, label, *label_ext, false)
+            Kind::Text { at, width, fixed, bg, layout, .. } => {
+                let w = if *fixed { *width } else { layout.width.max(self.width * 0.5) };
+                let r = FRect { l: at.0, t: at.1, r: at.0 + w, b: at.1 + layout.height.max(self.width * LINE_HEIGHT) };
+                if *bg { r.inflate(self.width * BACKGROUND_PAD) } else { r }
+            }
+            Kind::Pencil(v) | Kind::Marker(v) | Kind::Erase(v) => pts(v),
+            Kind::Piece { at, bitmap } | Kind::Recolour { at, bitmap } => FRect { l: at.0, t: at.1, r: at.0 + bitmap.w as f32, b: at.1 + bitmap.h as f32 },
+            Kind::Fill(r) => *r,
+            Kind::Lens { at } => FRect::from_pts(*at, *at).inflate(self.width),
+            Kind::Number { at, arrow, label, layout, .. } => {
+                let disc = step_label_pill(*at, self.width, label, layout.width, false)
                     .unwrap_or(FRect { l: at.0 - self.width, t: at.1 - self.width, r: at.0 + self.width, b: at.1 + self.width });
                 if let Some(tip) = arrow {
                     disc.union(&FRect::from_pts(*at, *tip).inflate(number_arrow_width(self.width) / 2.0))
@@ -264,12 +629,17 @@ impl Item {
                 (k - 1.0).abs() * r_px <= half + tol
             }
             Kind::Text { .. } | Kind::Censor { .. } | Kind::Spotlight(_) => self.bounds().inflate(tol).contains(p),
+            Kind::Piece { .. } | Kind::Fill(_) => self.bounds().contains(p),
+            // (part of the picture: never picked up)
+            Kind::Recolour { .. } => false,
+            Kind::Erase(v) => polyline_hit(v, p, half),
+            Kind::Lens { at } => ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= self.width + tol,
             Kind::Pencil(v) => polyline_hit(v, p, half + tol),
             Kind::Marker(v) => polyline_hit(v, p, half * MARKER_FACTOR + tol),
-            Kind::Number { at, arrow, label, label_ext, .. } => {
+            Kind::Number { at, arrow, label, layout, .. } => {
                 ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() <= self.width + tol
                     || arrow.is_some_and(|tip| dist_to_segment(p, *at, tip) <= number_arrow_width(self.width) / 2.0 + tol)
-                    || step_label_pill(*at, self.width, label, *label_ext, false).is_some_and(|pill| pill.inflate(tol).contains(p))
+                    || step_label_pill(*at, self.width, label, layout.width, false).is_some_and(|pill| pill.inflate(tol).contains(p))
             }
         }
     }
@@ -282,14 +652,22 @@ impl Item {
             Kind::Line { a, b } => Kind::Line { a: mv(*a), b: mv(*b) },
             Kind::Rect(r) => Kind::Rect(r.translate(d)),
             Kind::Ellipse(r) => Kind::Ellipse(r.translate(d)),
-            Kind::Text { at, text, ext } => Kind::Text { at: mv(*at), text: text.clone(), ext: *ext },
+            Kind::Text { at, text, width, fixed, md, bg, layout } => {
+                Kind::Text { at: mv(*at), text: text.clone(), width: *width, fixed: *fixed, md: *md, bg: *bg, layout: layout.clone() }
+            }
             Kind::Pencil(v) => Kind::Pencil(v.iter().map(|p| mv(*p)).collect()),
             Kind::Marker(v) => Kind::Marker(v.iter().map(|p| mv(*p)).collect()),
-            Kind::Number { at, n, arrow, label, label_ext } => {
-                Kind::Number { at: mv(*at), n: *n, arrow: arrow.map(mv), label: label.clone(), label_ext: *label_ext }
+            Kind::Number { at, n, arrow, label, md, layout } => {
+                Kind::Number { at: mv(*at), n: *n, arrow: arrow.map(mv), label: label.clone(), md: *md, layout: layout.clone() }
             }
             Kind::Censor { r, mode } => Kind::Censor { r: r.translate(d), mode: *mode },
             Kind::Spotlight(r) => Kind::Spotlight(r.translate(d)),
+            // (whole pixels: a piece is pixels)
+            Kind::Piece { at, bitmap } => Kind::Piece { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
+            Kind::Fill(r) => Kind::Fill(r.translate(d)),
+            Kind::Erase(v) => Kind::Erase(v.iter().map(|p| mv(*p)).collect()),
+            Kind::Lens { at } => Kind::Lens { at: mv(*at) },
+            Kind::Recolour { at, bitmap } => Kind::Recolour { at: ((at.0 + d.0).round(), (at.1 + d.1).round()), bitmap: bitmap.clone() },
         };
         Item { kind, ..self.clone() }
     }
@@ -299,6 +677,13 @@ impl Item {
         match &self.kind {
             Kind::Arrow { a, b } | Kind::Line { a, b } => vec![(Grip::Start, *a), (Grip::End, *b)],
             Kind::Number { at, arrow: Some(tip), .. } => vec![(Grip::Start, *at), (Grip::End, *tip)],
+            Kind::Text { bg, .. } => {
+                let b = self.bounds();
+                // (measured from the letters' box, filled or not: the room kept for the background then holds the grip inside the snip)
+                let right = if *bg { b.r - self.width * BACKGROUND_PAD } else { b.r };
+                // (just outside the box, so that it does not lie on the last letter)
+                vec![(Grip::Width, (right + self.width * GRIP_OUT, (b.t + b.b) / 2.0))]
+            }
             Kind::Rect(r) | Kind::Ellipse(r) | Kind::Spotlight(r) | Kind::Censor { r, .. } => handle_points(*r).into_iter().map(|(h, p)| (Grip::Edge(h), p)).collect(),
             _ => Vec::new(),
         }
@@ -306,24 +691,34 @@ impl Item {
 
     /// The item with one grip dragged to `p` (`square`: Shift, keeps a rectangle square and a line on a 45 degree step).
     pub fn with_grip(&self, grip: Grip, p: PtF, square: bool) -> Item {
+        if let (Kind::Text { .. }, Grip::Width) = (&self.kind, grip) {
+            let mut it = self.clone();
+            let em = self.width;
+            if let Kind::Text { at, width, fixed, .. } = &mut it.kind {
+                (*width, *fixed) = ((p.0 - em * GRIP_OUT - at.0).max(em), true);
+            }
+            return it;
+        }
         let kind = match (&self.kind, grip) {
             (Kind::Arrow { b, .. }, Grip::Start) => Kind::Arrow { a: if square { constrain_line(*b, p) } else { p }, b: *b },
             (Kind::Arrow { a, .. }, Grip::End) => Kind::Arrow { a: *a, b: if square { constrain_line(*a, p) } else { p } },
             (Kind::Line { b, .. }, Grip::Start) => Kind::Line { a: if square { constrain_line(*b, p) } else { p }, b: *b },
             (Kind::Line { a, .. }, Grip::End) => Kind::Line { a: *a, b: if square { constrain_line(*a, p) } else { p } },
-            (Kind::Number { n, arrow: Some(tip), label, label_ext, .. }, Grip::Start) => Kind::Number {
+            (Kind::Number { n, arrow: Some(tip), label, md, layout, .. }, Grip::Start) => Kind::Number {
                 at: if square { constrain_line(*tip, p) } else { p },
                 n: *n,
                 arrow: Some(*tip),
                 label: label.clone(),
-                label_ext: *label_ext,
+                md: *md,
+                layout: layout.clone(),
             },
-            (Kind::Number { at, n, arrow: Some(_), label, label_ext }, Grip::End) => Kind::Number {
+            (Kind::Number { at, n, arrow: Some(_), label, md, layout }, Grip::End) => Kind::Number {
                 at: *at,
                 n: *n,
                 arrow: Some(if square { constrain_line(*at, p) } else { p }),
                 label: label.clone(),
-                label_ext: *label_ext,
+                md: *md,
+                layout: layout.clone(),
             },
             (Kind::Rect(r), Grip::Edge(h)) => Kind::Rect(resize_rect(*r, h, p, square)),
             (Kind::Ellipse(r), Grip::Edge(h)) => Kind::Ellipse(resize_rect(*r, h, p, square)),
@@ -338,6 +733,8 @@ impl Item {
 /// Which part of an item or of the snip's rectangle is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grip {
+    /// The right side of a text: how wide it is before it wraps.
+    Width,
     Start,
     End,
     Edge(Handle),
@@ -425,21 +822,32 @@ pub fn arrow_shape(a: PtF, b: PtF, width: f32) -> ArrowShape {
     ArrowShape { shaft_end: (b.0 - ux * head * 0.8, b.1 - uy * head * 0.8), tip: b, left: (base.0 - uy * half, base.1 + ux * half), right: (base.0 + uy * half, base.1 - ux * half) }
 }
 
+/// A connector arrow between the numbered markers with the ids `from` and `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Link {
+    pub from: u32,
+    pub to: u32,
+    pub start: PtF,
+    pub end: PtF,
+    pub color: Color,
+    pub width: f32,
+}
+
 /// Connector arrows between consecutive numbered markers (`1 -> 2 -> 3`), trimmed to their circle edges.
 /// Overlapping or nearly-touching circles are skipped.
-pub fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
-    let mut steps: Vec<(u32, PtF, f32, Color, Option<FRect>)> = items
-        .iter()
+pub fn step_links<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<Link> {
+    let mut steps: Vec<(u32, PtF, f32, Color, Option<FRect>, u32)> = items
+        .into_iter()
         .filter_map(|it| match &it.kind {
-            Kind::Number { at, n, label, label_ext, .. } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, *label_ext, false))),
+            Kind::Number { at, n, label, layout, .. } => Some((*n, *at, it.width, it.color, step_label_pill(*at, it.width, label, layout.width, false), it.id)),
             _ => None,
         })
         .collect();
     steps.sort_by_key(|s| s.0);
     let mut out = Vec::new();
     for pair in steps.windows(2) {
-        let (_, a_at, a_w, a_col, a_pill) = pair[0];
-        let (_, b_at, b_w, _, b_pill) = pair[1];
+        let (_, a_at, a_w, a_col, a_pill, from) = pair[0];
+        let (_, b_at, b_w, _, b_pill, to) = pair[1];
         let (dx, dy) = (b_at.0 - a_at.0, b_at.1 - a_at.1);
         let dist = (dx * dx + dy * dy).sqrt();
         if dist > f32::EPSILON {
@@ -453,10 +861,16 @@ pub fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
             let start = (a_at.0 + ux * (a_out + 2.0), a_at.1 + uy * (a_out + 2.0));
             let end = (b_at.0 - ux * (b_out + 2.0), b_at.1 - uy * (b_out + 2.0));
             let stroke_w = (a_w * 0.18).max(2.0);
-            out.push((start, end, a_col, stroke_w));
+            out.push(Link { from, to, start, end, color: a_col, width: stroke_w });
         }
     }
     out
+}
+
+/// [`step_links`] without the ids.
+#[cfg(test)]
+fn step_connectors(items: &[Item]) -> Vec<(PtF, PtF, Color, f32)> {
+    step_links(items).into_iter().map(|l| (l.start, l.end, l.color, l.width)).collect()
 }
 
 /// How far the ray from a marker's centre along the unit vector `dir` stays inside the marker (its circle, or its label pill).
@@ -573,6 +987,19 @@ struct Snap {
 
 const HISTORY: usize = 100;
 
+/// One typing session. It is one step of the document's history, taken when it begins; inside it the editor has its own.
+#[derive(Clone, Debug)]
+struct Typing {
+    id: u32,
+    editor: Editor,
+    /// The item was made by this session (an empty one is dropped, and the history entry of its making with it).
+    fresh: bool,
+    /// Tells this typing from every other, for what arrives late (a paste).
+    session: u32,
+    /// The x that Up and Down keep to, from the first of them.
+    goal: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Doc {
     /// The snip's rectangle in the virtual screen.
@@ -597,10 +1024,25 @@ pub struct Doc {
     pub draft: Option<Item>,
     /// The rectangle the crop tool is dragging (the snip's rectangle becomes it when the button comes up).
     pub crop_draft: Option<FRect>,
-    /// The text item being typed into.
-    pub editing: Option<u32>,
-    /// The text item being edited was made by this edit (an empty one is dropped, and the history entry of its making with it).
-    edit_fresh: bool,
+    /// The box the fill tool is dragging (what has its colour is filled when the button comes up).
+    pub fill_draft: Option<FRect>,
+    /// Whether texts and labels made now take markdown, and whether texts made now stand on a filled background.
+    pub markdown: bool,
+    pub background: bool,
+    /// How many typings have begun.
+    typings: u32,
+    /// The text or marker label being typed into, with its editor.
+    typing: Option<Typing>,
+    /// The rectangle chosen with the area tool.
+    pub area: Option<FRect>,
+    /// The piece last copied or cut, and where it was taken from (or last pasted). Not part of the history.
+    pub clip: Option<(Arc<Bitmap>, PtF)>,
+    /// How far the view is zoomed in (1: not at all): a click's reach is as many times smaller in the picture.
+    pub zoom: f32,
+    /// The item being moved by the arrow keys and the history's length then: further presses are the same step.
+    nudged: Option<(u32, usize)>,
+    /// The colour the next eraser stroke gets: what surrounds the place where it starts.
+    pub erase_color: Color,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
 }
@@ -623,8 +1065,16 @@ impl Doc {
             connect_steps: false,
             draft: None,
             crop_draft: None,
-            editing: None,
-            edit_fresh: false,
+            fill_draft: None,
+            markdown: false,
+            background: false,
+            typing: None,
+            typings: 0,
+            area: None,
+            clip: None,
+            zoom: 1.0,
+            nudged: None,
+            erase_color: Color(255, 255, 255),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -632,15 +1082,21 @@ impl Doc {
 
     /// The reach of a click on a thin thing, device px.
     pub fn tolerance(&self) -> f32 {
-        6.0 * self.unit
+        6.0 * self.reach_unit()
+    }
+
+    /// [`Doc::unit`] for what the pointer can reach: smaller in the picture while the view is zoomed in.
+    pub fn reach_unit(&self) -> f32 {
+        self.unit / self.zoom.max(1.0)
     }
 
     pub fn sel_f(&self) -> FRect {
         FRect::of(self.sel)
     }
 
+    /// While typing, the editor's history is the one undo and redo go through.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.typing.as_ref().map_or(!self.undo.is_empty(), |t| t.editor.can_undo())
     }
     /// How many steps an undo can go back.
     #[cfg(test)]
@@ -648,7 +1104,7 @@ impl Doc {
         self.undo.len()
     }
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.typing.as_ref().map_or(!self.redo.is_empty(), |t| t.editor.can_redo())
     }
 
     fn snap(&self) -> Snap {
@@ -663,6 +1119,7 @@ impl Doc {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.nudged = None;
     }
 
     fn restore(&mut self, s: Snap) {
@@ -671,15 +1128,20 @@ impl Doc {
         self.next_id = s.next_id;
         self.draft = None;
         self.crop_draft = None;
-        self.editing = None;
-        self.edit_fresh = false;
-        if self.selected.is_some_and(|id| !self.items.iter().any(|i| i.id == id)) {
+        self.fill_draft = None;
+        self.typing = None;
+        self.area = None;
+        self.nudged = None;
+        // (gone, or covered by a fill that came back: the arrow keys and Delete must not act on it)
+        if self.selected.is_some_and(|id| self.items.iter().position(|i| i.id == id).is_none_or(|ix| self.filled_over(ix))) {
             self.selected = None;
         }
     }
 
     pub fn undo(&mut self) -> bool {
-        self.finish_edit();
+        if self.typing.is_some() {
+            return self.edit(Editor::undo);
+        }
         let Some(prev) = self.undo.pop() else { return false };
         let now = self.snap();
         self.redo.push(now);
@@ -688,7 +1150,9 @@ impl Doc {
     }
 
     pub fn redo(&mut self) -> bool {
-        self.finish_edit();
+        if self.typing.is_some() {
+            return self.edit(Editor::redo);
+        }
         let Some(next) = self.redo.pop() else { return false };
         let now = self.snap();
         self.undo.push(now);
@@ -702,9 +1166,45 @@ impl Doc {
 
     /// The item `id` is now `item` (a drag of it; the history step is the caller's).
     pub fn replace_item(&mut self, id: u32, item: Item) {
-        if let Some(i) = self.item_mut(id) {
-            *i = item;
+        let Some(ix) = self.items.iter().position(|i| i.id == id) else { return };
+        self.items[ix] = item;
+        self.censor_over_fills(id);
+    }
+
+    /// Call after any change to an item: a censor goes after the last background fill. A fill is a stencil made from the picture of
+    /// its time, clear where the text was and opaque with the censor as it was then: a censor left under it would not hide text it is
+    /// moved onto, and strengthened, traces of the weaker one would stay on top of it.
+    fn censor_over_fills(&mut self, id: u32) {
+        let Some(ix) = self.items.iter().position(|i| i.id == id && matches!(i.kind, Kind::Censor { .. })) else { return };
+        // (after what the fill lifted too, where the censor hid it before: see `paint_order`)
+        let cover = last_cover_before(&self.items, id);
+        if self.filled_over_at(ix)
+            && let Some(last) = self.items.iter().rposition(|i| matches!(i.kind, Kind::Recolour { .. }) || cover.is_some_and(|c| i.id <= c))
+        {
+            let it = self.items.remove(ix);
+            self.items.insert(last, it);
         }
+    }
+
+    /// Whether a background fill was made over the item at `ix`.
+    fn filled_over_at(&self, ix: usize) -> bool {
+        self.items[ix + 1..].iter().any(|i| matches!(i.kind, Kind::Recolour { .. }))
+    }
+
+    /// Whether the item at `ix` is part of a filled picture (see [`split_for_fill`]): moved, it would slide under the fill and leave a
+    /// ghost. (Not a censor: it goes over the fill when it is changed.)
+    fn filled_over(&self, ix: usize) -> bool {
+        !matches!(self.items[ix].kind, Kind::Censor { .. }) && self.filled_over_at(ix)
+    }
+
+    /// The arrows between the numbered markers, when they are shown.
+    pub fn links(&self) -> Vec<Link> {
+        if self.connect_steps { step_links(&self.items) } else { Vec::new() }
+    }
+
+    /// The same with their places in `part`, some of the items in [`paint_order`].
+    pub fn links_in(&self, part: &[Item]) -> Vec<(usize, Link)> {
+        place_links_in(&self.links(), &paint_order(&self.items), part)
     }
 
     /// The handle of the snip's own rectangle near `p`, if any (the nearest of the eight, within reach).
@@ -741,10 +1241,87 @@ impl Doc {
         self.items.iter_mut().find(|i| i.id == id)
     }
 
+    /// Whether a grip of the selected item is within reach of `p` (the corners of an ellipse lie off its outline).
+    pub fn grip_at(&self, p: PtF) -> bool {
+        let reach = 7.0 * self.reach_unit();
+        let selected = self.selected.and_then(|id| self.item(id));
+        selected.is_some_and(|it| it.grips().into_iter().any(|(_, q)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach))
+    }
+
+    /// The state of the background switch, `None` when there is none: the selected text's, else what the next text gets.
+    pub fn background_shown(&self) -> Option<bool> {
+        match self.selected.and_then(|id| self.item(id)).map(|i| &i.kind) {
+            Some(Kind::Text { bg, .. }) => Some(*bg),
+            _ => (self.tool == Tool::Text).then_some(self.background),
+        }
+    }
+
+    pub fn toggle_background(&mut self) {
+        let Some(on) = self.background_shown().map(|on| !on) else { return };
+        self.background = on;
+        let Some(id) = self.selected.filter(|id| matches!(self.item(*id).map(|i| &i.kind), Some(Kind::Text { .. }))) else { return };
+        self.step_for(id);
+        if let Some(Kind::Text { bg, .. }) = self.item_mut(id).map(|i| &mut i.kind) {
+            *bg = on;
+        }
+    }
+
+    /// The selected text, when `p` is on its width grip.
+    pub fn width_grip_at(&self, p: PtF) -> Option<u32> {
+        let reach = 7.0 * self.reach_unit();
+        let it = self.selected.and_then(|id| self.item(id))?;
+        let near = |q: PtF| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) <= reach * reach;
+        it.grips().into_iter().any(|(g, q)| g == Grip::Width && near(q)).then_some(it.id)
+    }
+
+    /// Whether `p` is inside the text or marker label that is being typed.
+    pub fn in_open_text(&self, p: PtF) -> bool {
+        let Some(it) = self.editing().and_then(|id| self.item(id)) else { return false };
+        match &it.kind {
+            Kind::Text { .. } => it.bounds().inflate(2.0 * self.reach_unit()).contains(p),
+            Kind::Number { at, label, layout, .. } => step_label_pill(*at, it.width, label, layout.width, true).is_some_and(|r| r.contains(p)),
+            _ => false,
+        }
+    }
+
+    /// The source position of the open text's letter boundary nearest to `p`.
+    pub fn text_position(&self, p: PtF) -> Option<usize> {
+        let it = self.editing().and_then(|id| self.item(id))?;
+        let (origin, layout) = match &it.kind {
+            Kind::Text { at, layout, .. } => (*at, layout),
+            Kind::Number { at, layout, .. } => ((at.0 + it.width * 1.35, at.1 - layout.height / 2.0), layout),
+            _ => return None,
+        };
+        Some(layout.position_at(p.0 - origin.0.round(), p.1 - origin.1.round()))
+    }
+
+    /// The width grip was dragged to `p`. While typing it is part of the typing's one history step.
+    pub fn drag_width(&mut self, id: u32, p: PtF) {
+        let typing = self.editing() == Some(id);
+        let right = self.sel_f().r;
+        let Some(mut it) = self.item(id).map(|i| i.with_grip(Grip::Width, p, false)) else { return };
+        // (no wider than to the snip's right edge)
+        // (the background's room stays free also while it is off: switching it on then cuts and rewraps nothing)
+        if let Kind::Text { at, width, .. } = &mut it.kind {
+            *width = width.min((right - it.width * BACKGROUND_PAD - at.0).max(it.width));
+        }
+        it.relayout(typing);
+        self.replace_item(id, it);
+    }
+
     /// The item under `p`, the topmost.
     pub fn top_hit(&self, p: PtF) -> Option<u32> {
         let tol = self.tolerance();
-        self.items.iter().rev().find(|i| i.hit(p, tol)).map(|i| i.id)
+        // (a hole or an eraser stroke is not picked up, and neither is what lies under it)
+        let (mut ix, mut it) = self.items.iter().enumerate().rev().find(|(_, i)| i.hit(p, tol))?;
+        // (a fill puts a spotlight after the newer things that stayed below: they are still on top of it, and hit first)
+        if matches!(it.kind, Kind::Spotlight(_))
+            && let Some(newer) = self.items[..ix].iter().enumerate().rev().find(|(_, i)| i.id > it.id && i.hit(p, tol))
+        {
+            (ix, it) = newer;
+        }
+        // (nor what a background fill has covered, see `filled_over`)
+        (!self.filled_over(ix) && !matches!(it.kind, Kind::Fill(_) | Kind::Erase(_))).then_some(it.id)
     }
 
     /// The width a new item of the current tool gets.
@@ -754,6 +1331,8 @@ impl Doc {
             Tool::Text => TEXT_PX[ix] * self.unit,
             Tool::Number => NUMBER_R[ix] * self.unit,
             Tool::Censor => [8.0, 14.0, 24.0][ix] * self.unit,
+            Tool::Eraser => [12.0, 28.0, 60.0][ix] * self.unit,
+            Tool::Lens => [50.0, 80.0, 130.0][ix] * self.unit,
             _ => STROKES[ix] * self.unit,
         }
     }
@@ -761,7 +1340,16 @@ impl Doc {
     fn make_item(&mut self, kind: Kind) -> Item {
         let id = self.next_id;
         self.next_id += 1;
-        Item { id, kind, color: self.color, width: self.new_width() }
+        let color = if matches!(kind, Kind::Erase(_)) { self.erase_color } else { self.color };
+        let mut kind = kind;
+        match &mut kind {
+            Kind::Text { md, bg, .. } => (*md, *bg) = (self.markdown, self.background),
+            Kind::Number { md, .. } => *md = self.markdown,
+            _ => {}
+        }
+        let mut item = Item { id, kind, color, width: self.new_width() };
+        item.relayout(false);
+        item
     }
 
     /// A new item with the current style, not yet in the list (for a draft). Ids come from the document so they stay unique.
@@ -794,13 +1382,122 @@ impl Doc {
         true
     }
 
+    // ---- pieces of the picture
+
+    /// The selected item, when it is a piece: where it is and its pixels.
+    pub fn selected_piece(&self) -> Option<(Arc<Bitmap>, PtF)> {
+        match &self.item(self.selected?)?.kind {
+            Kind::Piece { at, bitmap } => Some((bitmap.clone(), *at)),
+            _ => None,
+        }
+    }
+
+    /// How far `item` may move of the wanted `d`: a piece stays inside the snip (one larger than the snip moves freely).
+    pub fn keep_inside(&self, item: &Item, d: PtF) -> PtF {
+        if !matches!(item.kind, Kind::Piece { .. }) {
+            return d;
+        }
+        let (b, sel) = (item.bounds(), self.sel_f());
+        let keep = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
+        (keep(d.0, sel.l - b.l, sel.r - b.r), keep(d.1, sel.t - b.t, sel.b - b.b))
+    }
+
+    /// A press begins something new: the next arrow key is its own step.
+    pub fn end_nudge(&mut self) {
+        self.nudged = None;
+    }
+
+    /// The arrow keys move the selected item by `d`. A run of presses is one step, together with the lift that began it.
+    pub fn nudge(&mut self, d: PtF) -> bool {
+        let Some(item) = self.selected.and_then(|id| self.item(id)).cloned() else { return false };
+        self.finish_edit();
+        let d = self.keep_inside(&item, d);
+        if d == (0.0, 0.0) {
+            return false;
+        }
+        if self.nudged != Some((item.id, self.undo.len())) {
+            self.push_undo();
+        }
+        self.replace_item(item.id, item.moved(d));
+        self.nudged = Some((item.id, self.undo.len()));
+        true
+    }
+
+    /// The step just taken (a lift) and the arrow keys that follow it are one.
+    pub fn nudge_goes_on(&mut self) {
+        self.nudged = self.selected.map(|id| (id, self.undo.len()));
+    }
+
+    fn push_item(&mut self, kind: Kind, color: Color) -> u32 {
+        let mut item = self.make_item(kind);
+        item.color = color;
+        let id = item.id;
+        self.items.push(item);
+        id
+    }
+
+    /// The area is emptied: `fill` over it, one step.
+    pub fn clear_area(&mut self, r: FRect, fill: Color) {
+        self.finish_edit();
+        self.push_undo();
+        self.push_item(Kind::Fill(r), fill);
+        self.area = None;
+        self.selected = None;
+    }
+
+    /// A background in a new colour (the changed pixels of `bitmap`, its top-left at `at`) is put on the picture, under the
+    /// drawings (see [`split_for_fill`]): one step.
+    #[cfg(test)]
+    pub fn recolour(&mut self, at: PtF, bitmap: Arc<Bitmap>) {
+        self.finish_edit();
+        let (under, over) = split_for_fill(&self.items, &self.links());
+        let (under, over) = (under.into_iter().cloned().collect(), over.into_iter().cloned().collect());
+        self.recolour_between(at, bitmap, under, over);
+    }
+
+    /// The same with the two parts of the items, as [`split_for_fill`] made them for the picture the bitmap comes from.
+    pub fn recolour_between(&mut self, at: PtF, bitmap: Arc<Bitmap>, under: Vec<Item>, over: Vec<Item>) {
+        self.push_undo();
+        self.items = under;
+        self.push_item(Kind::Recolour { at, bitmap }, self.color);
+        self.items.extend(over);
+        self.area = None;
+        self.selected = None;
+    }
+
+    /// The area becomes a piece that can be dragged, with `fill` left behind: one step. Returns the piece's id.
+    pub fn lift(&mut self, bitmap: Arc<Bitmap>, r: FRect, fill: Color) -> u32 {
+        self.clear_area(r, fill);
+        let id = self.push_item(Kind::Piece { at: (r.l, r.t), bitmap }, self.color);
+        self.selected = Some(id);
+        id
+    }
+
+    /// The copied piece is put on top, a little aside of where it came from, selected and with the select tool so it can be dragged.
+    pub fn paste(&mut self) -> bool {
+        let Some((bitmap, from)) = self.clip.clone() else { return false };
+        self.finish_edit();
+        let off = (16.0 * self.unit).round();
+        let sel = self.sel_f();
+        // (inside the snip; a piece larger than the snip keeps to its left and top)
+        let x = (from.0 + off).min(sel.r - bitmap.w as f32).max(sel.l);
+        let y = (from.1 + off).min(sel.b - bitmap.h as f32).max(sel.t);
+        self.push_undo();
+        let id = self.push_item(Kind::Piece { at: (x, y), bitmap: bitmap.clone() }, self.color);
+        self.clip = Some((bitmap, (x, y)));
+        self.area = None;
+        self.tool = Tool::Select;
+        self.selected = Some(id);
+        true
+    }
+
     /// Escape: finishes typing, else deselects. True when it did something (false: the snip itself is cancelled).
     pub fn escape(&mut self) -> bool {
-        if self.editing.is_some() {
+        if self.typing.is_some() {
             self.finish_edit();
             return true;
         }
-        if self.draft.take().is_some() {
+        if self.draft.take().is_some() || self.fill_draft.take().is_some() || self.area.take().is_some() {
             return true;
         }
         self.selected.take().is_some()
@@ -810,12 +1507,13 @@ impl Doc {
     pub fn set_color(&mut self, c: Color) {
         self.color = c;
         if let Some(id) = self.selected
-            && self.item(id).is_some_and(|i| i.color != c)
+            && self.item(id).is_some_and(|i| i.color != c && (!i.kind.covers() || matches!(i.kind, Kind::Lens { .. })))
         {
-            self.push_undo();
+            self.step_for(id);
             if let Some(i) = self.item_mut(id) {
                 i.color = c;
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -823,25 +1521,19 @@ impl Doc {
     pub fn set_size(&mut self, ix: usize) {
         self.size = ix.min(2);
         let Some(id) = self.selected else { return };
-        let Some(tool) = self.item(id).map(|i| tool_of(&i.kind)) else { return };
+        let Some(tool) = self.item(id).filter(|i| !matches!(i.kind, Kind::Piece { .. } | Kind::Fill(_) | Kind::Recolour { .. })).map(|i| tool_of(&i.kind)) else { return };
         let saved = self.tool;
         self.tool = tool;
         let w = self.new_width();
         self.tool = saved;
         if self.item(id).is_some_and(|i| (i.width - w).abs() > f32::EPSILON) {
-            self.push_undo();
+            self.step_for(id);
+            let typing = self.editing() == Some(id);
             if let Some(i) = self.item_mut(id) {
                 i.width = w;
-                match &mut i.kind {
-                    Kind::Text { text, ext, .. } => {
-                        *ext = text_extent(text, w);
-                    }
-                    Kind::Number { label, label_ext, .. } => {
-                        *label_ext = if label.is_empty() { (0.0, 0.0) } else { text_extent(label, step_label_font(w)) };
-                    }
-                    _ => {}
-                }
+                i.relayout(typing);
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -854,6 +1546,7 @@ impl Doc {
             if let Some(Item { kind: Kind::Censor { mode, .. }, .. }) = self.item_mut(id) {
                 *mode = m;
             }
+            self.censor_over_fills(id);
         }
     }
 
@@ -867,89 +1560,197 @@ impl Doc {
 
     // ---- the text being typed
 
-    /// A text item is made at `at` and typed into.
+    /// The item being typed into.
+    pub fn editing(&self) -> Option<u32> {
+        self.typing.as_ref().map(|t| t.id)
+    }
+
+    /// The open text's caret, selection and history.
+    pub fn editor(&self) -> Option<&Editor> {
+        self.typing.as_ref().map(|t| &t.editor)
+    }
+
+    /// A history step for a change of the item `id`, unless it is the one being typed: its session is a step already.
+    pub fn step_for(&mut self, id: u32) {
+        if self.editing() != Some(id) {
+            self.push_undo();
+        }
+    }
+
+    /// A text item is made at `at` and typed into. It wraps at the snip's right edge as it is now; started so close to that edge
+    /// that there is not room for four letters' height, it starts further left.
     pub fn begin_text(&mut self, at: PtF) -> u32 {
         self.finish_edit();
         self.push_undo();
-        let item = self.make_item(Kind::Text { at, text: String::new(), ext: (0.0, 0.0) });
-        let id = item.id;
-        let em = item.width;
-        let mut item = item;
-        if let Kind::Text { ext, .. } = &mut item.kind {
-            *ext = text_extent("", em);
+        let mut item = self.make_item(Kind::text(at, "", 0.0));
+        let (id, em) = (item.id, item.width);
+        let (sel, pad) = (self.sel_f(), em * BACKGROUND_PAD);
+        if let Kind::Text { at, width, .. } = &mut item.kind {
+            let room = em * 4.0;
+            if sel.r - at.0 - pad < room {
+                at.0 = (sel.r - room - pad).max(sel.l);
+            }
+            *width = (sel.r - at.0 - pad).max(em);
         }
+        item.relayout(true);
         self.items.push(item);
-        self.editing = Some(id);
-        self.edit_fresh = true;
+        self.typings += 1;
+        self.typing = Some(Typing { id, editor: Editor::new("", false), fresh: true, goal: None, session: self.typings });
         self.selected = Some(id);
         id
     }
 
     /// An existing text or numbered marker label is typed into again.
     pub fn edit_text(&mut self, id: u32) {
-        if self.editing == Some(id) {
+        if self.editing() == Some(id) {
             return;
         }
         self.finish_edit();
-        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Text { .. } | Kind::Number { .. })) {
-            self.push_undo();
-            self.editing = Some(id);
-            self.edit_fresh = false;
-            self.selected = Some(id);
+        let editor = match self.item(id).map(|i| &i.kind) {
+            Some(Kind::Text { text, .. }) => Editor::new(text, false),
+            Some(Kind::Number { label, .. }) => Editor::new(label, true),
+            _ => return,
+        };
+        self.push_undo();
+        self.typings += 1;
+        self.typing = Some(Typing { id, editor, fresh: false, goal: None, session: self.typings });
+        self.selected = Some(id);
+        if let Some(i) = self.item_mut(id) {
+            i.relayout(true);
         }
     }
 
-    fn with_text(&mut self, f: impl FnOnce(&mut String)) -> bool {
-        let Some(id) = self.editing else { return false };
-        let Some(i) = self.item_mut(id) else { return false };
-        let w = i.width;
-        match &mut i.kind {
-            Kind::Text { text, ext, .. } => {
-                f(text);
-                *ext = text_extent(text, w);
-                true
-            }
-            Kind::Number { label, label_ext, .. } => {
-                f(label);
-                *label_ext = if label.is_empty() { (0.0, 0.0) } else { text_extent(label, step_label_font(w)) };
-                true
-            }
-            _ => false,
+    /// Does `f` to the open text and shows what came of it in the item. False when nothing is open or `f` did nothing.
+    pub fn edit(&mut self, f: impl FnOnce(&mut Editor) -> bool) -> bool {
+        let Some(t) = self.typing.as_mut() else { return false };
+        t.goal = None;
+        if !f(&mut t.editor) {
+            return false;
         }
+        let (id, now) = (t.id, t.editor.text().to_string());
+        let Some(i) = self.item_mut(id) else { return false };
+        match &mut i.kind {
+            Kind::Text { text, .. } => *text = now,
+            Kind::Number { label, .. } => *label = now,
+            _ => return false,
+        }
+        i.relayout(true);
+        true
+    }
+
+    /// Moves the caret or the selection.
+    pub fn move_caret(&mut self, f: impl FnOnce(&mut Editor)) -> bool {
+        let Some(t) = self.typing.as_mut() else { return false };
+        t.goal = None;
+        f(&mut t.editor);
+        true
+    }
+
+    /// Whether the text or label being typed takes markdown; `Some(true)`: headers and bullets too (a text, not a label).
+    pub fn styles_offered(&self) -> Option<bool> {
+        match self.item(self.editing()?)?.kind {
+            Kind::Text { md: true, .. } => Some(true),
+            Kind::Number { md: true, .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether pressing the button would take its style away.
+    pub fn style_lit(&self, button: Button) -> bool {
+        let (Some(blocks), Some(e)) = (self.styles_offered(), self.editor()) else { return false };
+        let sel = e.selection();
+        let (anchor, caret) = if e.caret() == sel.start { (sel.end, sel.start) } else { (sel.start, sel.end) };
+        match button {
+            Button::Mark(m) => markup::has_mark(e.text(), anchor, caret, m, blocks),
+            Button::Block(k) => blocks && markup::has_block(e.text(), anchor, caret, k),
+        }
+    }
+
+    /// A style shortcut or button: one step of the typing's history.
+    pub fn style(&mut self, button: Button) -> bool {
+        let Some(blocks) = self.styles_offered() else { return false };
+        if matches!(button, Button::Block(_)) && !blocks {
+            return false;
+        }
+        self.edit(|e| {
+            let sel = e.selection();
+            let (anchor, caret) = if e.caret() == sel.start { (sel.end, sel.start) } else { (sel.start, sel.end) };
+            let change = match button {
+                Button::Mark(m) => markup::toggle_mark(e.text(), anchor, caret, m, blocks),
+                Button::Block(k) => markup::toggle_block(e.text(), anchor, caret, k),
+            };
+            let changed = change.text != e.text();
+            if changed {
+                e.replace(change.text, change.anchor, change.caret);
+            }
+            changed
+        })
+    }
+
+    /// The open typing's number and whether it takes one line only.
+    pub fn typing_session(&self) -> Option<(u32, bool)> {
+        self.typing.as_ref().map(|t| (t.session, t.editor.single_line()))
+    }
+
+    /// Inserts `text` if the typing with number `session` is still open.
+    pub fn paste_into(&mut self, session: u32, text: &str) -> bool {
+        self.typing.as_ref().is_some_and(|t| t.session == session) && self.edit(|e| e.paste(text))
+    }
+
+    /// The open item's layout, which the caret moves over.
+    fn open_layout(&self) -> Option<Arc<Layout>> {
+        match &self.item(self.editing()?)?.kind {
+            Kind::Text { layout, .. } | Kind::Number { layout, .. } => Some(layout.clone()),
+            _ => None,
+        }
+    }
+
+    /// A caret key: by character, word or to an end in the source; up, down, Home and End on the lines as they are shown.
+    pub fn caret_to(&mut self, to: Move, extend: bool) -> bool {
+        let Some(layout) = self.open_layout() else { return false };
+        let Some(t) = self.typing.as_mut() else { return false };
+        let goal = t.goal.take();
+        let e = &mut t.editor;
+        match to {
+            Move::Left => e.left(false, extend),
+            Move::Right => e.right(false, extend),
+            Move::WordLeft => e.left(true, extend),
+            Move::WordRight => e.right(true, extend),
+            Move::TextStart => e.caret_to_start(extend),
+            Move::TextEnd => e.caret_to_end(extend),
+            Move::LineStart => e.set_caret(layout.row_start(e.caret()), extend),
+            Move::LineEnd => e.set_caret(layout.row_end(e.caret()), extend),
+            Move::Up | Move::Down => {
+                let (pos, x) = layout.vertical(e.caret(), to == Move::Down, goal);
+                e.set_caret(pos, extend);
+                t.goal = Some(x);
+            }
+        }
+        true
     }
 
     pub fn type_text(&mut self, s: &str) -> bool {
-        let single_line = self.editing.and_then(|id| self.item(id)).is_some_and(|i| matches!(i.kind, Kind::Number { .. }));
-        let clean: String = s.chars().filter(|c| !c.is_control() || (!single_line && *c == '\n')).collect();
-        if clean.is_empty() {
-            return false;
-        }
-        self.with_text(|t| t.push_str(&clean))
+        self.edit(|e| e.type_text(s))
     }
 
     pub fn backspace(&mut self) -> bool {
-        self.with_text(|t| {
-            t.pop();
-        })
+        self.edit(|e| e.delete_back(false))
     }
 
     /// Ends the typing. A text with nothing in it is dropped (with the history step of its making, when it was made by this edit).
     /// A numbered marker is never dropped when its label is cleared.
     pub fn finish_edit(&mut self) {
-        let Some(id) = self.editing.take() else { return };
-        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. })) {
-            if let Some(Item { kind: Kind::Number { label, label_ext, .. }, .. }) = self.item_mut(id)
+        let Some(Typing { id, fresh, .. }) = self.typing.take() else { return };
+        if let Some(i) = self.item_mut(id) {
+            if let Kind::Number { label, .. } = &mut i.kind
                 && label.trim().is_empty()
             {
                 label.clear();
-                *label_ext = (0.0, 0.0);
             }
-            if let (Some(snap), Some(now)) = (self.undo.last(), self.item(id))
-                && snap.items.iter().find(|i| i.id == id) == Some(now)
-            {
-                self.undo.pop();
-            }
-            self.edit_fresh = false;
+            i.relayout(false);
+        }
+        if matches!(self.item(id).map(|i| &i.kind), Some(Kind::Number { .. })) {
+            self.drop_unchanged_step(id);
             return;
         }
         let empty = matches!(self.item(id).map(|i| &i.kind), Some(Kind::Text { text, .. }) if text.trim().is_empty());
@@ -958,17 +1759,22 @@ impl Doc {
             if self.selected == Some(id) {
                 self.selected = None;
             }
-            // (nothing came of the edit: no step to undo)
-            self.undo.pop();
-        } else if !self.edit_fresh {
-            // an edit that changed nothing is not a step either
-            if let (Some(snap), Some(now)) = (self.undo.last(), self.item(id))
-                && snap.items.iter().find(|i| i.id == id) == Some(now)
-            {
+            // (a new text that stayed empty leaves no step; an old one that was emptied can be brought back)
+            if fresh {
                 self.undo.pop();
             }
+        } else if !fresh {
+            self.drop_unchanged_step(id);
         }
-        self.edit_fresh = false;
+    }
+
+    /// An edit that changed nothing is not a step.
+    fn drop_unchanged_step(&mut self, id: u32) {
+        if let (Some(snap), Some(now)) = (self.undo.last(), self.item(id))
+            && snap.items.iter().find(|i| i.id == id) == Some(now)
+        {
+            self.undo.pop();
+        }
     }
 }
 
@@ -985,6 +1791,10 @@ pub fn tool_of(k: &Kind) -> Tool {
         Kind::Number { .. } => Tool::Number,
         Kind::Censor { .. } => Tool::Censor,
         Kind::Spotlight(_) => Tool::Spotlight,
+        Kind::Piece { .. } | Kind::Fill(_) => Tool::Area,
+        Kind::Erase(_) => Tool::Eraser,
+        Kind::Lens { .. } => Tool::Lens,
+        Kind::Recolour { .. } => Tool::Fill,
     }
 }
 
@@ -1005,11 +1815,162 @@ mod tests {
     #[test]
     fn the_tool_letters_are_the_ones_of_the_brief_and_unique() {
         let letters: String = Tool::ALL.iter().map(|t| t.letter()).collect();
-        assert_eq!(letters, "SALROTPMNBHCI");
+        assert_eq!(letters, "SXALROTPMNBGEFHCI");
         for t in Tool::ALL {
             assert_eq!(Tool::of_letter(t.letter().to_ascii_lowercase()), Some(t));
         }
-        assert_eq!(Tool::of_letter('x'), None);
+        assert_eq!(Tool::of_letter('q'), None);
+    }
+
+    #[test]
+    fn a_fill_lies_over_the_picture_and_under_the_drawings() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Line;
+        let line = d.new_item(Kind::Line { a: (10.0, 10.0), b: (60.0, 10.0) });
+        let line = d.add(line);
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        let order = paint_order(&d.items);
+        assert!(matches!(order[0].kind, Kind::Recolour { .. }));
+        assert_eq!(order[1].id, line);
+        assert_eq!(d.top_hit((30.0, 10.0)), Some(line), "the drawing is still picked up");
+        assert_eq!(d.top_hit((30.0, 50.0)), None, "a fill is not");
+        assert_eq!(split_for_fill(&d.items, &[]).0.len(), 1);
+        assert!(order[0].kind.hides() && !order[0].kind.covers());
+        d.undo();
+        assert_eq!(d.items.len(), 1);
+    }
+
+    #[test]
+    fn a_censor_moved_after_a_fill_goes_over_it_and_a_piece_under_a_fill_is_left_alone() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Censor;
+        let censor = d.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 30.0, b: 30.0 }, mode: CensorMode::Solid });
+        let censor = d.add(censor);
+        let piece = d.new_item(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) });
+        let piece = d.add(piece);
+        assert_eq!(d.top_hit((65.0, 65.0)), Some(piece));
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        assert_eq!(d.top_hit((65.0, 65.0)), None, "the piece is part of the filled picture now");
+        let moved = d.item(censor).unwrap().moved((40.0, 0.0));
+        d.replace_item(censor, moved);
+        assert_eq!(paint_order(&d.items).last().unwrap().id, censor);
+    }
+
+    #[test]
+    fn a_censor_changed_after_a_fill_goes_over_it() {
+        type Change = fn(&mut Doc);
+        let changes: [(&str, Change); 3] = [
+            ("mode", |d| d.set_censor_mode(CensorMode::Solid)),
+            ("size", |d| d.set_size(2)),
+            ("colour", |d| d.set_color(Color(9, 9, 9))),
+        ];
+        for (what, change) in changes {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            d.tool = Tool::Censor;
+            let censor = d.new_item(Kind::Censor { r: FRect { l: 10.0, t: 10.0, r: 30.0, b: 30.0 }, mode: CensorMode::Pixelate });
+            let censor = d.add(censor);
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            d.selected = Some(censor);
+            // (what is chosen already changes nothing, so nothing moves)
+            d.set_censor_mode(CensorMode::Pixelate);
+            d.set_size(1);
+            d.set_color(Color(1, 2, 3));
+            assert_eq!(d.items[0].id, censor, "{what}: still under the fill");
+            change(&mut d);
+            assert_eq!(paint_order(&d.items).last().unwrap().id, censor, "{what}");
+            d.undo();
+            assert_eq!(d.items[0].id, censor, "{what}: one step back, under the fill again");
+        }
+    }
+
+    #[test]
+    fn a_redone_fill_lets_go_of_a_piece_it_covers_and_keeps_hold_of_a_glass() {
+        for (kind, held) in [(Kind::Piece { at: (60.0, 60.0), bitmap: Bitmap::new(10, 10, vec![255; 400]) }, false), (Kind::Lens { at: (60.0, 60.0) }, true)] {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            let under = d.new_item(kind);
+            let under = d.add(under);
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            d.undo();
+            d.selected = Some(under);
+            d.redo();
+            assert_eq!(d.selected, held.then_some(under));
+        }
+    }
+
+    #[test]
+    fn a_fill_holds_what_a_later_cover_touches_and_lifts_the_rest() {
+        // (each item, a stroke that only comes near it, and one that touches what it paints)
+        let box_ = FRect { l: 20.0, t: 20.0, r: 80.0, b: 80.0 };
+        let hook = vec![(20.0, 20.0), (80.0, 20.0), (80.0, 80.0)];
+        let cases = [
+            (Kind::Rect(box_), (50.0, 50.0), (80.0, 50.0)),
+            (Kind::Ellipse(box_), (22.0, 22.0), (50.0, 20.0)),
+            (Kind::Line { a: (20.0, 20.0), b: (80.0, 80.0) }, (70.0, 30.0), (50.0, 50.0)),
+            (Kind::Arrow { a: (20.0, 50.0), b: (80.0, 50.0) }, (50.0, 65.0), (64.0, 59.0)),
+            // (drawn rounded: it stays away from its corner)
+            (Kind::Pencil(hook.clone()), (82.0, 14.0), (72.0, 28.0)),
+            (Kind::Marker(hook), (30.0, 60.0), (30.0, 30.0)),
+            (Kind::text((20.0, 20.0), "a", 1000.0), (50.0, 60.0), (82.0, 30.0)),
+            (Kind::Lens { at: (50.0, 50.0) }, (70.0, 50.0), (53.0, 50.0)),
+        ];
+        for (kind, near, on) in cases {
+            for (at, held) in [(near, false), (on, true)] {
+                let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+                let mut it = d.new_item(kind.clone());
+                it.width = 4.0;
+                // (a text of 60 x 20, whatever the font measures)
+                if let Kind::Text { layout, .. } = &mut it.kind {
+                    *layout = Arc::new(Layout { width: 60.0, height: 20.0, rows: Vec::new() });
+                }
+                let id = d.add(it);
+                let mut rub = d.new_item(Kind::Erase(vec![at]));
+                rub.width = 4.0;
+                d.add(rub);
+                d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+                let ix = d.items.iter().position(|i| i.id == id).unwrap();
+                assert_eq!(d.filled_over(ix), held, "{kind:?} and {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_censor_made_inside_a_spotlight_is_picked_up_after_a_fill_too() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        let spot = d.new_item(Kind::Spotlight(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }));
+        let spot = d.add(spot);
+        let censor = d.new_item(Kind::Censor { r: FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 }, mode: CensorMode::Solid });
+        let censor = d.add(censor);
+        for _ in 0..2 {
+            assert_eq!((d.top_hit((40.0, 40.0)), d.top_hit((80.0, 80.0))), (Some(censor), Some(spot)));
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        }
+    }
+
+    #[test]
+    fn a_censor_under_a_later_piece_or_stroke_is_not_picked_up_through_a_spotlight() {
+        for cover in [Kind::Piece { at: (30.0, 30.0), bitmap: Bitmap::new(20, 20, vec![255; 1600]) }, Kind::Erase(vec![(40.0, 40.0)])] {
+            let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+            for kind in [Kind::Spotlight(FRect { l: 10.0, t: 10.0, r: 90.0, b: 90.0 }), Kind::Censor { r: FRect { l: 30.0, t: 30.0, r: 50.0, b: 50.0 }, mode: CensorMode::Solid }, cover] {
+                let it = d.new_item(kind);
+                d.add(it);
+            }
+            d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+            assert_eq!(d.top_hit((40.0, 40.0)), None, "the cover is part of the filled picture, and so is what lies under it");
+        }
+    }
+
+    #[test]
+    fn a_drawing_under_one_that_stays_below_a_fill_stays_below_it_too() {
+        let mut d = Doc::new(Rect::new(0, 0, 100, 100), Rect::new(0, 0, 100, 100), 1.0, Color(1, 2, 3));
+        d.tool = Tool::Line;
+        let mut ids = Vec::new();
+        for kind in [Kind::Line { a: (10.0, 10.0), b: (10.0, 50.0) }, Kind::Line { a: (5.0, 30.0), b: (90.0, 30.0) }, Kind::Line { a: (5.0, 80.0), b: (90.0, 80.0) }, Kind::Erase(vec![(80.0, 30.0)])] {
+            let it = d.new_item(kind);
+            ids.push(d.add(it));
+        }
+        d.recolour((0.0, 0.0), Bitmap::new(100, 100, vec![255; 40_000]));
+        let fill = ids[3] + 1;
+        assert_eq!(paint_order(&d.items).iter().map(|i| i.id).collect::<Vec<_>>(), [ids[0], ids[1], ids[3], fill, ids[2]]);
     }
 
     #[test]
@@ -1072,7 +2033,7 @@ mod tests {
         d.tool = Tool::Number;
         for k in 1..=3 {
             assert_eq!(d.next_number(), k);
-            let it = d.new_item(Kind::Number { at: (150. + 40. * k as f32, 150.), n: k, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+            let it = d.new_item(Kind::number((150. + 40. * k as f32, 150.), k, None));
             d.add(it);
         }
         d.selected = Some(d.items[1].id);
@@ -1133,9 +2094,9 @@ mod tests {
         d.type_text("yo");
         assert!(d.backspace());
         d.finish_edit();
-        let Kind::Text { text, ext, .. } = &d.item(id).unwrap().kind else { panic!() };
+        let Kind::Text { text, layout, .. } = &d.item(id).unwrap().kind else { panic!() };
         assert_eq!(text, "hix\ny");
-        assert!(ext.1 > 2.0 * d.item(id).unwrap().width, "two lines tall");
+        assert!(layout.height > 2.0 * d.item(id).unwrap().width, "two lines tall");
         // one step to undo for the whole typing
         assert!(d.undo());
         assert!(d.item(id).is_none());
@@ -1180,6 +2141,164 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_or_size_changed_while_typing_is_part_of_the_sessions_one_step() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let before = d.undo_depth();
+        let id = d.begin_text((150., 150.));
+        d.set_color(Color(1, 2, 3));
+        d.set_size(2);
+        d.finish_edit();
+        assert!(d.item(id).is_none(), "nothing was typed");
+        assert_eq!(d.undo_depth(), before, "and no step is left behind");
+        let id = d.begin_text((150., 150.));
+        d.type_text("a");
+        d.set_color(Color(4, 5, 6));
+        d.finish_edit();
+        assert_eq!(d.undo_depth(), before + 1);
+        assert!(d.undo());
+        assert!(d.item(id).is_none());
+    }
+
+    #[test]
+    fn undo_while_typing_goes_back_in_the_text_and_keeps_it_open() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.type_text("abc");
+        d.edit(|e| e.paste("def"));
+        assert!(d.undo());
+        let Kind::Text { text, .. } = &d.item(id).unwrap().kind else { panic!() };
+        assert_eq!((text.as_str(), d.editing()), ("abc", Some(id)));
+        assert!(d.undo());
+        assert!(!d.can_undo() && !d.undo(), "nothing left, and no other drawing is touched");
+        assert_eq!(d.editing(), Some(id));
+    }
+
+    #[test]
+    fn an_old_text_that_was_emptied_comes_back_with_undo() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 150.));
+        d.type_text("keep");
+        d.finish_edit();
+        d.edit_text(id);
+        d.edit(|e| {
+            e.select_all();
+            e.delete_back(false)
+        });
+        d.finish_edit();
+        assert!(d.item(id).is_none());
+        assert!(d.undo());
+        assert!(d.item(id).is_some());
+    }
+
+    fn rows_of(d: &Doc, id: u32) -> Vec<String> {
+        let Kind::Text { layout, .. } = &d.item(id).unwrap().kind else { panic!() };
+        layout.rows.iter().map(|r| r.runs.iter().map(|r| r.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn a_long_text_wraps_at_the_snips_edge_and_moving_it_does_not_rewrap() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let id = d.begin_text((150., 120.));
+        d.edit(|e| e.paste("one two three four five six seven eight nine ten eleven twelve"));
+        d.finish_edit();
+        let rows = rows_of(&d, id);
+        assert!(rows.len() > 1, "{rows:?}");
+        let it = d.item(id).unwrap().clone();
+        assert!(it.bounds().r <= d.sel_f().r, "nothing goes past the edge");
+        d.replace_item(id, it.moved((-40., 10.)));
+        d.edit_text(id);
+        d.finish_edit();
+        assert_eq!(rows_of(&d, id), rows);
+    }
+
+    #[test]
+    fn a_text_started_close_to_the_right_edge_starts_further_left() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let right = d.sel_f().r;
+        let id = d.begin_text((right - 5., 150.));
+        d.type_text("ab");
+        d.finish_edit();
+        let it = d.item(id).unwrap();
+        let Kind::Text { at, width, .. } = &it.kind else { panic!() };
+        assert!((right - at.0 - it.width * (4.0 + BACKGROUND_PAD)).abs() < 0.01, "{at:?}");
+        assert!((*width - it.width * 4.0).abs() < 0.01);
+    }
+
+    /// Run with `cargo test --release layout_of_a_full_paste -- --ignored`.
+    #[test]
+    #[ignore = "a timing: only meaningful in a release build"]
+    fn layout_of_a_full_paste_is_fast() {
+        let text: String = "Rechtsschutzversicherung and a few short words, then more of them. ".chars().cycle().take(10_000).collect();
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(!lay_out(&text, 22.0, Some(900.0), true, true, true).rows.is_empty());
+        }
+        let each = started.elapsed() / 5;
+        assert!(each.as_millis() < 16, "{each:?}");
+    }
+
+    #[test]
+    fn the_caret_moves_over_the_shown_lines_and_keeps_its_place_down_a_short_one() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        d.begin_text((110., 110.));
+        d.edit(|e| e.paste("abcdef\nx\nabcdef"));
+        d.caret_to(Move::TextStart, false);
+        for _ in 0..5 {
+            d.caret_to(Move::Right, false);
+        }
+        d.caret_to(Move::Down, false);
+        assert_eq!(d.editor().unwrap().caret(), 8, "the end of the short line");
+        d.caret_to(Move::Down, false);
+        assert_eq!(d.editor().unwrap().caret(), 14, "back where it was");
+        d.caret_to(Move::LineStart, true);
+        assert_eq!(d.editor().unwrap().selected(), "abcde");
+        d.caret_to(Move::LineEnd, false);
+        assert_eq!(d.editor().unwrap().caret(), 15);
+    }
+
+    #[test]
+    fn a_paste_that_comes_late_is_dropped() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        let id = d.begin_text((110., 110.));
+        let (first, single) = d.typing_session().unwrap();
+        assert!(!single);
+        assert!(d.paste_into(first, "abc"));
+        d.finish_edit();
+        assert!(!d.paste_into(first, "late"), "the typing is over");
+        d.edit_text(id);
+        assert!(!d.paste_into(first, "late"), "another typing, of the same text");
+        assert_eq!(d.editor().unwrap().text(), "abc");
+    }
+
+    #[test]
+    fn the_background_switch_is_for_the_text_tool_and_a_selected_text_and_is_one_step() {
+        let mut d = doc();
+        d.tool = Tool::Select;
+        assert_eq!(d.background_shown(), None);
+        d.tool = Tool::Text;
+        assert_eq!(d.background_shown(), Some(false), "off at first");
+        let id = d.begin_text((110., 110.));
+        d.type_text("one two three four five six seven eight nine ten eleven twelve");
+        d.finish_edit();
+        let (rows, plain, steps) = (rows_of(&d, id), d.item(id).unwrap().bounds(), d.undo_depth());
+        d.toggle_background();
+        let filled = d.item(id).unwrap().bounds();
+        assert_eq!(d.undo_depth(), steps + 1);
+        assert_eq!(rows_of(&d, id), rows);
+        assert!(filled.l < plain.l && filled.t < plain.t && filled.r <= d.sel_f().r, "{filled:?}");
+        assert_eq!(d.top_hit((filled.l + 1.0, filled.t + 1.0)), Some(id), "the background is grabbed too");
+        d.undo();
+        assert_eq!(d.background_shown(), Some(false));
+    }
+
+    #[test]
     fn escape_ends_typing_then_the_draft_then_the_selection_and_only_then_is_the_snips() {
         let mut d = doc();
         let id = rect_item(&mut d, FRect { l: 110., t: 110., r: 200., b: 200. });
@@ -1189,7 +2308,7 @@ mod tests {
         d.begin_text((150., 150.));
         d.type_text("a");
         assert!(d.escape(), "finishes the typing");
-        assert!(d.editing.is_none());
+        assert!(d.editing().is_none());
     }
 
     #[test]
@@ -1209,13 +2328,13 @@ mod tests {
         assert!((b.1).abs() < 1e-3, "Shift: a step of 45 degrees, here the horizontal");
         let r = Item { id: 2, kind: Kind::Rect(FRect { l: 0., t: 0., r: 10., b: 10. }), color: Color(0, 0, 0), width: 3. };
         assert_eq!(r.grips().len(), 8);
-        let t = Item { id: 3, kind: Kind::Number { at: (0., 0.), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, color: Color(0, 0, 0), width: 3. };
+        let t = Item { id: 3, kind: Kind::number((0., 0.), 1, None), color: Color(0, 0, 0), width: 3. };
         assert!(t.grips().is_empty());
     }
 
     #[test]
     fn a_numbered_marker_with_arrow_hits_moves_and_drags_its_grips() {
-        let it = Item { id: 1, kind: Kind::Number { at: (100., 100.), n: 1, arrow: Some((200., 100.)), label: String::new(), label_ext: (0.0, 0.0) }, color: Color(255, 0, 0), width: 15. };
+        let it = Item { id: 1, kind: Kind::number((100., 100.), 1, Some((200., 100.))), color: Color(255, 0, 0), width: 15. };
         // hit on disc and on shaft, miss far away
         assert!(it.hit((100., 100.), 4.0));
         assert!(it.hit((160., 101.), 4.0), "hit on arrow shaft");
@@ -1225,12 +2344,12 @@ mod tests {
         assert!(b.l <= 85.0 && b.r >= 200.0);
         // move translates both disc and tip
         let m = it.moved((10., -20.));
-        assert_eq!(m.kind, Kind::Number { at: (110., 80.), n: 1, arrow: Some((210., 80.)), label: String::new(), label_ext: (0.0, 0.0) });
+        assert_eq!(m.kind, Kind::number((110., 80.), 1, Some((210., 80.))));
         // grips: Start at disc, End at tip
         assert_eq!(it.grips(), vec![(Grip::Start, (100., 100.)), (Grip::End, (200., 100.))]);
         // dragging Start moves `at`, dragging End moves `tip` (with Shift constraining to 45 deg)
         let s = it.with_grip(Grip::Start, (100., 150.), false);
-        assert_eq!(s.kind, Kind::Number { at: (100., 150.), n: 1, arrow: Some((200., 100.)), label: String::new(), label_ext: (0.0, 0.0) });
+        assert_eq!(s.kind, Kind::number((100., 150.), 1, Some((200., 100.))));
         let e = it.with_grip(Grip::End, (200., 108.), true);
         let Kind::Number { at, arrow: Some(tip), .. } = e.kind else { panic!() };
         assert_eq!(at, (100., 100.));
@@ -1249,21 +2368,21 @@ mod tests {
     fn step_number_label_editing_keeps_marker_on_clear_ignores_newlines_and_undoes() {
         let mut d = doc();
         d.tool = Tool::Number;
-        let it = d.new_item(Kind::Number { at: (200., 200.), n: 1, arrow: None, label: String::new(), label_ext: (0.0, 0.0) });
+        let it = d.new_item(Kind::number((200., 200.), 1, None));
         let id = d.add(it);
-        assert!(step_label_pill((200., 200.), 15.0, "", (0.0, 0.0), false).is_none());
-        assert!(step_label_pill((200., 200.), 15.0, "", (0.0, 0.0), true).is_some());
+        assert!(step_label_pill((200., 200.), 15.0, "", 0.0, false).is_none());
+        assert!(step_label_pill((200., 200.), 15.0, "", 0.0, true).is_some());
 
         // edit label: single-line, backspace works, one undo step
         d.edit_text(id);
-        assert_eq!(d.editing, Some(id));
+        assert_eq!(d.editing(), Some(id));
         assert!(d.type_text("Click\nHere!"));
         assert!(d.backspace());
         d.finish_edit();
-        assert!(d.editing.is_none());
-        let Kind::Number { label, label_ext, .. } = &d.item(id).unwrap().kind else { panic!() };
+        assert!(d.editing().is_none());
+        let Kind::Number { label, layout, .. } = &d.item(id).unwrap().kind else { panic!() };
         assert_eq!(label, "ClickHere");
-        assert!(label_ext.0 > 0.0 && label_ext.1 > 0.0);
+        assert!(layout.width > 0.0 && layout.height > 0.0);
 
         // bounds and hit cover the pill area
         let it = d.item(id).unwrap();
@@ -1274,10 +2393,10 @@ mod tests {
 
         // moved preserves label and label_ext
         let moved = it.moved((10.0, -5.0));
-        let Kind::Number { at, label: ml, label_ext: me, .. } = &moved.kind else { panic!() };
+        let Kind::Number { at, label: ml, layout: me, .. } = &moved.kind else { panic!() };
         assert_eq!(*at, (210., 195.));
         assert_eq!(ml, "ClickHere");
-        assert_eq!(*me, *label_ext);
+        assert_eq!(me, layout);
 
         // undo/redo restores previous label
         assert!(d.undo());
@@ -1300,14 +2419,14 @@ mod tests {
         }
         d.type_text("   ");
         d.finish_edit();
-        let Kind::Number { label, label_ext, .. } = &d.item(id).expect("marker kept").kind else { panic!() };
+        let Kind::Number { label, layout, .. } = &d.item(id).expect("marker kept").kind else { panic!() };
         assert!(label.is_empty());
-        assert_eq!(*label_ext, (0.0, 0.0));
+        assert_eq!(layout.width, 0.0);
     }
 
     #[test]
     fn step_connectors_sort_by_number_trim_to_edges_and_skip_overlapping() {
-        let mk = |id, at, n, width, color| Item { id, kind: Kind::Number { at, n, arrow: None, label: String::new(), label_ext: (0.0, 0.0) }, color, width };
+        let mk = |id, at, n, width, color| Item { id, kind: Kind::Number { at, n, arrow: None, label: String::new(), md: false, layout: Default::default() }, color, width };
         // fewer than 2 steps -> empty
         assert!(step_connectors(&[]).is_empty());
         assert!(step_connectors(&[mk(1, (10.0, 10.0), 1, 15.0, Color(255, 0, 0))]).is_empty());
@@ -1340,10 +2459,10 @@ mod tests {
 
     #[test]
     fn a_step_connector_stops_at_a_labeled_markers_pill() {
-        let labeled = Kind::Number { at: (100.0, 100.0), n: 1, arrow: None, label: "Open".into(), label_ext: (40.0, 16.0) };
-        let plain = Kind::Number { at: (300.0, 100.0), n: 2, arrow: None, label: String::new(), label_ext: (0.0, 0.0) };
+        let labeled = Kind::Number { at: (100.0, 100.0), n: 1, arrow: None, label: "Open".into(), md: false, layout: Arc::new(Layout { width: 40.0, height: 16.0, rows: Vec::new() }) };
+        let plain = Kind::number((300.0, 100.0), 2, None);
         let mk = |id, kind| Item { id, kind, color: Color(255, 0, 0), width: 15.0 };
-        let pill = step_label_pill((100.0, 100.0), 15.0, "Open", (40.0, 16.0), false).unwrap();
+        let pill = step_label_pill((100.0, 100.0), 15.0, "Open", 40.0, false).unwrap();
         let conns = step_connectors(&[mk(1, labeled), mk(2, plain)]);
         assert_eq!(conns.len(), 1);
         assert!((conns[0].0.0 - (pill.r + 2.0)).abs() < 1e-3, "starts past the pill: {:?}", conns[0].0);
@@ -1360,4 +2479,27 @@ mod tests {
         assert!((segs[1].0.0 - 10.0).abs() < 1e-3 && (segs[1].1.0 - 16.0).abs() < 1e-3);
         assert!((segs[2].0.0 - 20.0).abs() < 1e-3 && (segs[2].1.0 - 25.0).abs() < 1e-3);
     }
+    #[test]
+    fn styles_are_offered_for_markdown_items_only_and_are_one_step() {
+        let mut d = doc();
+        d.tool = Tool::Text;
+        d.begin_text((110., 110.));
+        assert_eq!(d.styles_offered(), None, "markdown off");
+        d.type_text("new");
+        assert!(!d.style(Button::Mark(markup::Mark::Bold)));
+        d.finish_edit();
+        d.markdown = true;
+        let id = d.begin_text((110., 200.));
+        d.type_text("new");
+        d.move_caret(|e| e.select_all());
+        assert!(d.style(Button::Mark(markup::Mark::Bold)));
+        assert_eq!((d.editor().unwrap().text(), d.editor().unwrap().selected()), ("**new**", "new"));
+        assert!(d.style_lit(Button::Mark(markup::Mark::Bold)));
+        d.undo();
+        assert_eq!(d.editor().unwrap().text(), "new");
+        assert!(d.style(Button::Block(markup::LineKind::Header(1))));
+        d.finish_edit();
+        assert_eq!(rows_of(&d, id), vec!["new"], "the sign is gone from the finished text");
+    }
+
 }

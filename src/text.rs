@@ -65,12 +65,74 @@ pub fn snip_name() -> &'static str {
     t!("Screen snip")
 }
 
+pub fn snip_loupe() -> &'static str {
+    t!("Magnifying glass while choosing a region")
+}
+pub fn snip_loupe_hint() -> &'static str {
+    t!("Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.")
+}
+
 // The settings window
 pub fn settings_title() -> &'static str {
     t!("hypersnip settings")
 }
 pub fn save_folder() -> &'static str {
     t!("Save folder")
+}
+pub fn sub_folders() -> &'static str {
+    t!("Sort into sub folders")
+}
+pub fn sub_folders_hint() -> &'static str {
+    t!("Saved snips and GIFs go into a folder inside the save folder, named by a pattern")
+}
+pub fn sub_folder_pattern() -> &'static str {
+    t!("Sub folder pattern")
+}
+pub fn insert() -> &'static str {
+    t!("Insert")
+}
+pub fn date_and_time() -> &'static str {
+    t!("Date and time")
+}
+pub fn incremental() -> &'static str {
+    t!("Incremental")
+}
+pub fn random() -> &'static str {
+    t!("Random")
+}
+pub fn computer() -> &'static str {
+    t!("Computer")
+}
+/// What a part of the sub folder pattern stands for, in the insert menu.
+pub fn pattern_part(token: &str) -> &'static str {
+    match token {
+        "%y" => t!("Year"),
+        "%yy" => t!("Year (2 digits)"),
+        "%mo" => t!("Month"),
+        "%mon" => t!("Month name (local language)"),
+        "%mon2" => t!("Month name (English)"),
+        "%w" => t!("Day name (local language)"),
+        "%w2" => t!("Day name (English)"),
+        "%wy" => t!("Week of year"),
+        "%d" => t!("Day"),
+        "%h" => t!("Hour"),
+        "%mi" => t!("Minute"),
+        "%s" => t!("Second"),
+        "%pm" => t!("AM or PM"),
+        "%i" => t!("Running number (%i{4} gives 0042)"),
+        "%ia" => t!("Running number with letters"),
+        "%ix" => t!("Running number, hexadecimal"),
+        "%rn" => t!("Random digit (%rn{4} gives four)"),
+        "%ra" => t!("Random letter or digit"),
+        "%rx" => t!("Random hexadecimal digit"),
+        "%guid" => t!("Random identifier (GUID)"),
+        "%cn" => t!("Computer name"),
+        "%un" => t!("User name"),
+        _ => "",
+    }
+}
+pub fn example_folder(folder: &str) -> String {
+    fill(t!("Example: {folder}"), &[("folder", folder)])
 }
 pub fn save_folder_hint() -> &'static str {
     t!("Empty: the Screenshots folder in Pictures")
@@ -234,6 +296,7 @@ pub fn seconds_short(n: u8) -> String {
 pub fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Select => t!("Select"),
+        Tool::Area => t!("Cut out an area"),
         Tool::Arrow => t!("Arrow"),
         Tool::Line => t!("Line"),
         Tool::Rect => t!("Rectangle"),
@@ -243,10 +306,22 @@ pub fn tool_name(tool: Tool) -> &'static str {
         Tool::Marker => t!("Marker"),
         Tool::Number => t!("Numbered marker"),
         Tool::Censor => t!("Censor"),
+        Tool::Eraser => t!("Eraser"),
+        Tool::Fill => t!("Fill"),
+        Tool::Lens => t!("Magnifying glass"),
         Tool::Spotlight => t!("Spotlight"),
         Tool::Crop => t!("Crop"),
         Tool::Picker => t!("Pick a colour"),
     }
+}
+pub fn cut_tip() -> &'static str {
+    t!("Cut the area (Ctrl+X)")
+}
+pub fn copy_piece_tip() -> &'static str {
+    t!("Copy the area (Ctrl+C)")
+}
+pub fn paste_tip() -> &'static str {
+    t!("Paste (Ctrl+V)")
 }
 /// "Arrow (A)": the tool's name and the key that picks it.
 pub fn tool_tip(tool: Tool) -> String {
@@ -258,6 +333,9 @@ pub fn censor_name(mode: CensorMode) -> &'static str {
         CensorMode::Blur => t!("Blur"),
         CensorMode::Solid => t!("Solid block"),
     }
+}
+pub fn background_tip() -> &'static str {
+    t!("Filled background")
 }
 pub fn number_connect_tip() -> &'static str {
     t!("Connect steps")
@@ -336,6 +414,25 @@ pub fn pin_borderless() -> &'static str {
 }
 pub fn pin_borderless_hint() -> &'static str {
     t!("Off: a pinned picture has a thin white line around it, so it stands out on a background of its own colour")
+}
+pub fn markdown() -> &'static str {
+    t!("Markdown in texts")
+}
+pub fn markdown_hint() -> &'static str {
+    t!("**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets")
+}
+pub fn style_tip(button: crate::annot::markup::Button) -> &'static str {
+    use crate::annot::markup::{Button, LineKind, Mark};
+    match button {
+        Button::Mark(Mark::Bold) => t!("Bold (Ctrl+B)"),
+        Button::Mark(Mark::Italic) => t!("Italic (Ctrl+I)"),
+        Button::Mark(Mark::Strike) => t!("Strikethrough (Ctrl+Shift+X)"),
+        Button::Mark(Mark::Code) => t!("Code (Ctrl+E)"),
+        Button::Block(LineKind::Header(1)) => t!("Large header"),
+        Button::Block(LineKind::Header(2)) => t!("Medium header"),
+        Button::Block(LineKind::Header(_)) => t!("Small header"),
+        Button::Block(_) => t!("Bullet list"),
+    }
 }
 pub fn ocr_saved() -> &'static str {
     t!("Saved")

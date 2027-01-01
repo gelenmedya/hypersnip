@@ -102,6 +102,48 @@
   "en": "Censor"
  },
  {
+  "id": "589a6ba3",
+  "key": "Cut out an area",
+  "tr": "Cut out an area",
+  "en": "Cut out an area"
+ },
+ {
+  "id": "700b2b05",
+  "key": "Eraser",
+  "tr": "Eraser",
+  "en": "Eraser"
+ },
+ {
+  "id": "32184168",
+  "key": "Fill",
+  "tr": "Fill",
+  "en": "Fill"
+ },
+ {
+  "id": "a7c3ada4",
+  "key": "Magnifying glass",
+  "tr": "Magnifying glass",
+  "en": "Magnifying glass"
+ },
+ {
+  "id": "48bf9f46",
+  "key": "Cut the area (Ctrl+X)",
+  "tr": "Cut the area (Ctrl+X)",
+  "en": "Cut the area (Ctrl+X)"
+ },
+ {
+  "id": "e2b42aae",
+  "key": "Copy the area (Ctrl+C)",
+  "tr": "Copy the area (Ctrl+C)",
+  "en": "Copy the area (Ctrl+C)"
+ },
+ {
+  "id": "a481a94b",
+  "key": "Paste (Ctrl+V)",
+  "tr": "Paste (Ctrl+V)",
+  "en": "Paste (Ctrl+V)"
+ },
+ {
   "id": "6e3b9647",
   "key": "Spotlight",
   "tr": "Spotlight",
@@ -112,6 +154,192 @@
   "key": "Crop",
   "tr": "Crop",
   "en": "Crop"
+ },
+ {
+  "id": "c7aa75d2",
+  "key": "Sort into sub folders",
+  "tr": "Sort into sub folders",
+  "en": "Sort into sub folders"
+ },
+ {
+  "id": "93c25f83",
+  "key": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern",
+  "tr": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern",
+  "en": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern"
+ },
+ {
+  "id": "457e3fed",
+  "key": "Sub folder pattern",
+  "tr": "Sub folder pattern",
+  "en": "Sub folder pattern"
+ },
+ {
+  "id": "0f317948",
+  "key": "Insert",
+  "tr": "Insert",
+  "en": "Insert"
+ },
+ {
+  "id": "7a78b5c5",
+  "key": "Date and time",
+  "tr": "Date and time",
+  "en": "Date and time"
+ },
+ {
+  "id": "7e3a55d3",
+  "key": "Incremental",
+  "tr": "Incremental",
+  "en": "Incremental"
+ },
+ {
+  "id": "4115d182",
+  "key": "Random",
+  "tr": "Random",
+  "en": "Random"
+ },
+ {
+  "id": "d76345b8",
+  "key": "Computer",
+  "tr": "Computer",
+  "en": "Computer"
+ },
+ {
+  "id": "155ee43c",
+  "key": "Year",
+  "tr": "Year",
+  "en": "Year"
+ },
+ {
+  "id": "09c0bc4b",
+  "key": "Year (2 digits)",
+  "tr": "Year (2 digits)",
+  "en": "Year (2 digits)"
+ },
+ {
+  "id": "a8761ba5",
+  "key": "Month",
+  "tr": "Month",
+  "en": "Month"
+ },
+ {
+  "id": "0a400b9e",
+  "key": "Month name (local language)",
+  "tr": "Month name (local language)",
+  "en": "Month name (local language)"
+ },
+ {
+  "id": "e7289b8f",
+  "key": "Month name (English)",
+  "tr": "Month name (English)",
+  "en": "Month name (English)"
+ },
+ {
+  "id": "4875bac6",
+  "key": "Day name (local language)",
+  "tr": "Day name (local language)",
+  "en": "Day name (local language)"
+ },
+ {
+  "id": "1e8d0f77",
+  "key": "Day name (English)",
+  "tr": "Day name (English)",
+  "en": "Day name (English)"
+ },
+ {
+  "id": "97c6ca43",
+  "key": "Week of year",
+  "tr": "Week of year",
+  "en": "Week of year"
+ },
+ {
+  "id": "4954229d",
+  "key": "Day",
+  "tr": "Day",
+  "en": "Day"
+ },
+ {
+  "id": "36310b2f",
+  "key": "Hour",
+  "tr": "Hour",
+  "en": "Hour"
+ },
+ {
+  "id": "2643df89",
+  "key": "Minute",
+  "tr": "Minute",
+  "en": "Minute"
+ },
+ {
+  "id": "f486b7fd",
+  "key": "Second",
+  "tr": "Second",
+  "en": "Second"
+ },
+ {
+  "id": "1a1506c7",
+  "key": "AM or PM",
+  "tr": "AM or PM",
+  "en": "AM or PM"
+ },
+ {
+  "id": "896ba0dc",
+  "key": "Running number (%i{4} gives 0042)",
+  "tr": "Running number (%i{4} gives 0042)",
+  "en": "Running number (%i{4} gives 0042)"
+ },
+ {
+  "id": "efaf271a",
+  "key": "Running number with letters",
+  "tr": "Running number with letters",
+  "en": "Running number with letters"
+ },
+ {
+  "id": "694541bc",
+  "key": "Running number, hexadecimal",
+  "tr": "Running number, hexadecimal",
+  "en": "Running number, hexadecimal"
+ },
+ {
+  "id": "2c47d011",
+  "key": "Random digit (%rn{4} gives four)",
+  "tr": "Random digit (%rn{4} gives four)",
+  "en": "Random digit (%rn{4} gives four)"
+ },
+ {
+  "id": "320aef7a",
+  "key": "Random letter or digit",
+  "tr": "Random letter or digit",
+  "en": "Random letter or digit"
+ },
+ {
+  "id": "bd3895ac",
+  "key": "Random hexadecimal digit",
+  "tr": "Random hexadecimal digit",
+  "en": "Random hexadecimal digit"
+ },
+ {
+  "id": "151da3bf",
+  "key": "Random identifier (GUID)",
+  "tr": "Random identifier (GUID)",
+  "en": "Random identifier (GUID)"
+ },
+ {
+  "id": "e9e790eb",
+  "key": "Computer name",
+  "tr": "Computer name",
+  "en": "Computer name"
+ },
+ {
+  "id": "5a6db215",
+  "key": "User name",
+  "tr": "User name",
+  "en": "User name"
+ },
+ {
+  "id": "94e68ff3",
+  "key": "Example: {folder}",
+  "tr": "Example: {folder}",
+  "en": "Example: {folder}"
  },
  {
   "id": "13f6f229",
@@ -142,6 +370,72 @@
   "key": "Connect steps",
   "tr": "Connect steps",
   "en": "Connect steps"
+ },
+ {
+  "id": "fc996fb7",
+  "key": "Filled background",
+  "tr": "Filled background",
+  "en": "Filled background"
+ },
+ {
+  "id": "c2268d73",
+  "key": "Markdown in texts",
+  "tr": "Markdown in texts",
+  "en": "Markdown in texts"
+ },
+ {
+  "id": "f1d45226",
+  "key": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "tr": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "en": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets"
+ },
+ {
+  "id": "2e75a7b1",
+  "key": "Bold (Ctrl+B)",
+  "tr": "Bold (Ctrl+B)",
+  "en": "Bold (Ctrl+B)"
+ },
+ {
+  "id": "4554f807",
+  "key": "Italic (Ctrl+I)",
+  "tr": "Italic (Ctrl+I)",
+  "en": "Italic (Ctrl+I)"
+ },
+ {
+  "id": "27d584a0",
+  "key": "Strikethrough (Ctrl+Shift+X)",
+  "tr": "Strikethrough (Ctrl+Shift+X)",
+  "en": "Strikethrough (Ctrl+Shift+X)"
+ },
+ {
+  "id": "a8310ffc",
+  "key": "Code (Ctrl+E)",
+  "tr": "Code (Ctrl+E)",
+  "en": "Code (Ctrl+E)"
+ },
+ {
+  "id": "386f2f49",
+  "key": "Large header",
+  "tr": "Large header",
+  "en": "Large header"
+ },
+ {
+  "id": "3dee429b",
+  "key": "Medium header",
+  "tr": "Medium header",
+  "en": "Medium header"
+ },
+ {
+  "id": "6a44eb61",
+  "key": "Small header",
+  "tr": "Small header",
+  "en": "Small header"
+ },
+ {
+  "id": "112b0203",
+  "key": "Bullet list",
+  "tr": "Bullet list",
+  "en": "Bullet list"
  },
  {
   "id": "45599092",
@@ -478,6 +772,18 @@
   "key": "WebP is saved without loss, so the quality does not apply to it",
   "tr": "WebP is saved without loss, so the quality does not apply to it",
   "en": "WebP is saved without loss, so the quality does not apply to it"
+ },
+ {
+  "id": "68408a7e",
+  "key": "Magnifying glass while choosing a region",
+  "tr": "Magnifying glass while choosing a region",
+  "en": "Magnifying glass while choosing a region"
+ },
+ {
+  "id": "b8f7a74b",
+  "key": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "tr": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "en": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way."
  },
  {
   "id": "09c17f20",

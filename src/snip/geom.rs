@@ -251,4 +251,16 @@ mod tests {
         let left = win(9, -1400, -500, -400, 500);
         assert_eq!(window_region(&left, &limit), Some(left.rect));
     }
+
+    #[test]
+    fn a_pointer_on_a_device_pixel_comes_back_as_that_pixel_at_any_scale() {
+        // (the arrows move the pointer by whole pixels: none may be lost or doubled on the way through the window's logical ones)
+        for scale in [1.0f32, 1.25, 1.5, 1.75] {
+            let m = Monitor { rect: Rect::new(-2560, -200, 0, 1240), scale };
+            for x in 0..2560 {
+                let y = x % 1440;
+                assert_eq!(to_screen(&m, (x as f32 / scale, y as f32 / scale)), (x - 2560, y - 200), "at {scale}");
+            }
+        }
+    }
 }

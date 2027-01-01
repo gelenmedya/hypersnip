@@ -4,10 +4,14 @@
 //!
 //! `point=X,Y` (the pointer moves there, virtual-screen pixels), `tab`, `full`, `take=L,T,R,B` (the region is taken as it is: no
 //! annotating), `select=L,T,R,B` (the region is chosen and the annotation phase begins, as a drag does), `cancel`, `wait` (nothing), `gif` (the GIF switch: a `select` then records).
-//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|spotlight|crop|picker|select`, `drag=X1,Y1,X2,Y2`
+//! Once annotating: `tool=arrow|line|rect|ellipse|text|pencil|marker|number|censor|lens|eraser|spotlight|crop|picker|select|area|fill`, `drag=X1,Y1,X2,Y2`
 //! (a press, a move and a release; a fifth number 1 holds Shift), `click=X,Y`, `type=TEXT` (typed into the text being edited),
 //! `colour=R,G,B`, `size=0|1|2`, `censor=pixelate|blur|solid`, and the keys by name: `undo`, `redo`, `delete`, `esc`, `enter`
-//! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`. Pixel coordinates are the virtual screen's.
+//! (the default action), `finish` (ends the typing), `backspace`, `newline`, `copy`, `save`, `copy_piece`, `cut`, `paste`, `text_copy`, `text_cut`, `text_paste`, `select_all`, `nudge=DX,DY`, `zoom=X,Y,N` (the wheel),
+//! `caret=left|right|wordleft|wordright|up|down|home|end|start|finish` (with `,shift` to select), `style=bold|italic|strike|code|h1|h2|h3|bullet`,
+//! `background` (the bar's switch), `press=X,Y` (a left click sent through the overlay window itself, so that what lies over the
+//! picture, the style strip, gets it), `state` (writes the typed text, the selection, the box and the lit buttons to the log),
+//! `width=X` (drags the selected text's width grip to X). Pixel coordinates are the virtual screen's.
 //! Steps are separated by `;`; one runs every 1.2 seconds (`HYPERSNIP_TEST_STEP_MS` changes it).
 //! A scripted run does not take the annotation keys from the keyboard (it is driven by its steps, and the person at the keyboard
 //! keeps typing); the key hook's own decisions are tested as pure code. `HYPERSNIP_TEST_OUT=<file>` makes the finished picture be written to that file, so a run can be checked pixel by pixel. `HYPERSNIP_TEST_NOCLIP=1` swaps the clipboard for one that takes everything and keeps nothing, so a test
@@ -15,7 +19,8 @@
 
 use std::time::Duration;
 
-use crate::annot::input::Command;
+use crate::annot::input::{Command, Move};
+use crate::annot::markup::{Button, LineKind, Mark};
 use crate::annot::model::{CensorMode, Color, Tool};
 use crate::rect::Rect;
 
@@ -23,7 +28,11 @@ use crate::rect::Rect;
 pub enum Step {
     Point(i32, i32),
     Tab,
+    /// The arrow keys while the region is being chosen, as one sum of steps.
+    Arrows(i32, i32),
     Full,
+    /// The wheel at a screen point, this many notches (0: not zoomed).
+    Zoom((i32, i32), i8),
     Take(Rect),
     Select(Rect),
     Cancel,
@@ -41,11 +50,50 @@ pub enum Step {
     ConnectSteps(bool),
     Pin,
     Ocr,
+    Style(Button),
+    Background,
+    Press((i32, i32)),
+    State,
+    /// The selected text's width grip is dragged to this screen x.
+    Width(i32),
+}
+
+fn move_named(n: &str) -> Option<Move> {
+    Some(match n {
+        "left" => Move::Left,
+        "right" => Move::Right,
+        "wordleft" => Move::WordLeft,
+        "wordright" => Move::WordRight,
+        "up" => Move::Up,
+        "down" => Move::Down,
+        "home" => Move::LineStart,
+        "end" => Move::LineEnd,
+        "start" => Move::TextStart,
+        "finish" => Move::TextEnd,
+        _ => return None,
+    })
+}
+
+fn button_named(n: &str) -> Option<Button> {
+    Some(match n {
+        "bold" => Button::Mark(Mark::Bold),
+        "italic" => Button::Mark(Mark::Italic),
+        "strike" => Button::Mark(Mark::Strike),
+        "code" => Button::Mark(Mark::Code),
+        "h1" => Button::Block(LineKind::Header(1)),
+        "h2" => Button::Block(LineKind::Header(2)),
+        "h3" => Button::Block(LineKind::Header(3)),
+        "bullet" => Button::Block(LineKind::Bullet),
+        _ => return None,
+    })
 }
 
 fn tool_named(n: &str) -> Option<Tool> {
     Some(match n {
         "select" => Tool::Select,
+        "area" => Tool::Area,
+        "eraser" => Tool::Eraser,
+        "lens" => Tool::Lens,
         "arrow" => Tool::Arrow,
         "line" => Tool::Line,
         "rect" => Tool::Rect,
@@ -58,6 +106,7 @@ fn tool_named(n: &str) -> Option<Tool> {
         "spotlight" => Tool::Spotlight,
         "crop" => Tool::Crop,
         "picker" => Tool::Picker,
+        "fill" => Tool::Fill,
         _ => return None,
     })
 }
@@ -69,6 +118,7 @@ pub fn parse(text: &str) -> Vec<Step> {
             let raw = raw.trim();
             let (name, arg) = raw.split_once('=').unwrap_or((raw, ""));
             match (name, nums(arg).as_slice()) {
+                ("zoom", [x, y, n]) => Some(Step::Zoom((*x, *y), (*n).clamp(-12, 12) as i8)),
                 ("point", [x, y]) => Some(Step::Point(*x, *y)),
                 ("take", [l, t, r, b]) => Some(Step::Take(Rect::new(*l, *t, *r, *b))),
                 ("select", [l, t, r, b]) => Some(Step::Select(Rect::new(*l, *t, *r, *b))),
@@ -101,9 +151,33 @@ pub fn parse(text: &str) -> Vec<Step> {
                 ("backspace", _) => Some(Step::Command(Command::Backspace)),
                 ("newline", _) => Some(Step::Command(Command::Newline)),
                 ("copy", _) => Some(Step::Command(Command::Copy)),
+                ("copy_piece", _) => Some(Step::Command(Command::CopyPiece)),
+                ("cut", _) => Some(Step::Command(Command::Cut)),
+                ("paste", _) => Some(Step::Command(Command::Paste)),
+                ("text_copy", _) => Some(Step::Command(Command::TextCopy)),
+                ("text_cut", _) => Some(Step::Command(Command::TextCut)),
+                ("text_paste", _) => Some(Step::Command(Command::TextPaste)),
+                ("select_all", _) => Some(Step::Command(Command::SelectAll)),
+                ("nudge", _) => match nums(arg).as_slice() {
+                    [x, y] => Some(Step::Command(Command::Nudge(*x, *y))),
+                    _ => None,
+                },
+                ("arrows", _) => match nums(arg).as_slice() {
+                    [x, y] => Some(Step::Arrows(*x, *y)),
+                    _ => None,
+                },
                 ("save", _) => Some(Step::Command(Command::Save)),
                 ("pin", _) => Some(Step::Pin),
                 ("ocr", _) => Some(Step::Ocr),
+                ("caret", _) => {
+                    let (to, shift) = arg.split_once(',').map_or((arg, false), |(to, s)| (to, s.trim() == "shift"));
+                    move_named(to.trim()).map(|m| Step::Command(Command::Caret(m, shift)))
+                }
+                ("style", _) => button_named(arg.trim()).map(Step::Style),
+                ("background", _) => Some(Step::Background),
+                ("press", [x, y]) => Some(Step::Press((*x, *y))),
+                ("state", _) => Some(Step::State),
+                ("width", [x]) => Some(Step::Width(*x)),
                 _ => None,
             }
         })
@@ -143,6 +217,10 @@ mod tests {
             vec![Step::Point(10, 20), Step::Tab, Step::Full, Step::Take(Rect::new(1, 2, 30, 40)), Step::Cancel, Step::Wait]
         );
         assert!(parse("").is_empty());
+        assert_eq!(
+            parse("caret=wordleft,shift;style=h2;background;press=3,4;state;caret=nowhere"),
+            vec![Step::Command(Command::Caret(Move::WordLeft, true)), Step::Style(Button::Block(LineKind::Header(2))), Step::Background, Step::Press((3, 4)), Step::State]
+        );
         assert_eq!(
             parse("select=0,0,9,9;tool=rect;drag=1,2,3,4;drag=1,2,3,4,1;click=5,6;type=hi, there;colour=1,2,3;size=7;censor=blur;connect_steps=1;connect_steps=0;undo;enter;tool=nope"),
             vec![

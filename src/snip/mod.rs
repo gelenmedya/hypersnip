@@ -34,6 +34,7 @@ pub mod hdr;
 pub mod keys;
 pub mod kept;
 pub mod model;
+pub mod pattern;
 pub mod place;
 pub mod save;
 pub mod tone;
