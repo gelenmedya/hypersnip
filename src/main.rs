@@ -36,6 +36,8 @@ impl Global for HotkeyHostGlobal {}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Disable rf-gpui's multi-frame smooth-scroll splitter so 1 physical wheel notch = 1 exact ScrollEvent.
+    gpui_platform_windows::SMOOTH_SCROLL.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut args = args::parse(std::env::args().skip(1));
     // (HyperIsland's Copy button: the clipboard is written and the process ends, nothing else starts)
     if let Some(address) = args.copy.as_deref() {
@@ -81,6 +83,10 @@ fn main() {
     // No window is the normal state of this program (the resident one has none; a snip's overlay closes before its notice opens): on
     // Windows GPUI would end the program with the last window, so it is only ended on purpose (`shot::ended`, `settings_closed`).
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).with_quit_mode(QuitMode::Explicit).run(move |cx| {
+        crate::annot::gdi_text::register_gdi_fonts();
+        if let Err(e) = cx.text_system().add_fonts(crate::annot::gdi_text::gpui_font_bytes()) {
+            log::warn!("bundled fonts could not be added to GPUI: {e:#}");
+        }
         gpui_kit::init(cx);
         cx.set_global(settings::load());
         look::install(cx, theme, resident);
@@ -108,7 +114,7 @@ fn main() {
         }
         // (a plain start shows the settings; the sign-in start shows nothing; a start that took an old version's place does what it
         // was started for)
-        run_resident(!args.resident && !asked, cx);
+        run_resident(!args.resident && !asked, args.companion, cx);
         if let Some(id) = args.open {
             shot::revisit(id, cx);
         } else if args.snip && delay.is_zero() {
@@ -119,9 +125,9 @@ fn main() {
     });
 }
 
-/// A plain start or the sign-in start: the hotkey's thread, and the settings window when it was a plain start. With no hotkey set the
-/// process only lives as long as the settings window (`settings_closed`); the sign-in start with none ends at once.
-fn run_resident(open_settings: bool, cx: &mut App) {
+/// A plain start, the sign-in start, or RustyFiles' companion start: holds the hotkey (if any) and opens settings on a plain start.
+/// In companion mode (`--companion`), HyperSnip stays resident even without its own hotkey and does not touch the Run Registry entry.
+fn run_resident(open_settings: bool, companion: bool, cx: &mut App) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
     let hotkey = hotkey::Hotkey::parse(&cx.global::<settings::Settings>().hotkey);
     match HotkeyHost::start(tx, hotkey) {
@@ -134,6 +140,12 @@ fn run_resident(open_settings: bool, cx: &mut App) {
         }
     })
     .detach();
+    if companion {
+        if open_settings {
+            settings_view::open(cx);
+        }
+        return;
+    }
     // (started by Windows with nothing to hold: a stale entry, or a hotkey cleared by hand in the file: it ends once its entry is gone)
     let end_after = !open_settings && hotkey.is_none();
     sync_autostart(hotkey.is_some(), end_after, cx);

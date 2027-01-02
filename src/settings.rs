@@ -116,6 +116,8 @@ pub struct Settings {
     pub auto_ocr: bool,
     /// A pinned picture has no line around it (issue 21).
     pub pin_borderless: bool,
+    /// Include the Windows mouse cursor in screen captures.
+    pub capture_cursor: bool,
 }
 
 pub const DEFAULT_QUALITY: u8 = 90;
@@ -138,6 +140,7 @@ impl Default for Settings {
             ocr_language: String::new(),
             auto_ocr: false,
             pin_borderless: false,
+            capture_cursor: false,
         }
     }
 }
@@ -196,6 +199,9 @@ impl Settings {
         if let Some(v) = table.get("pin_borderless").and_then(|v| v.as_bool()) {
             s.pin_borderless = v;
         }
+        if let Some(v) = table.get("capture_cursor").and_then(|v| v.as_bool()) {
+            s.capture_cursor = v;
+        }
         Ok(s)
     }
 
@@ -218,6 +224,7 @@ impl Settings {
         t.insert("ocr_language".into(), self.ocr_language.clone().into());
         t.insert("auto_ocr".into(), self.auto_ocr.into());
         t.insert("pin_borderless".into(), self.pin_borderless.into());
+        t.insert("capture_cursor".into(), self.capture_cursor.into());
         t.to_string()
     }
 
@@ -329,7 +336,7 @@ mod tests {
 
     #[test]
     fn it_round_trips() {
-        let s = Settings { save_dir: r"D:\shots".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true };
+        let s = Settings { save_dir: r"D:\shots".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, capture_cursor: true };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 

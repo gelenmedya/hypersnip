@@ -38,6 +38,8 @@ pub struct Model {
     monitors: Vec<Monitor>,
     /// Topmost first.
     windows: Vec<Win>,
+    /// Child/UI sub-region rectangles paired with their owner window HWND (collected off-UI thread).
+    sub_rects: Vec<(isize, Rect)>,
     limit: Rect,
     pointer: Option<Pt>,
     /// Where the button went down in the region mode.
@@ -49,7 +51,11 @@ pub struct Model {
 impl Model {
     pub fn new(monitors: Vec<Monitor>, windows: Vec<Win>) -> Model {
         let limit = geom::virtual_screen(&monitors);
-        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, snap: true }
+        Model { mode: Mode::Region, monitors, windows, sub_rects: Vec::new(), limit, pointer: None, drag_from: None, snap: true }
+    }
+
+    pub fn set_sub_regions(&mut self, rects: Vec<(isize, Rect)>) {
+        self.sub_rects = rects;
     }
 
     pub fn mode(&self) -> Mode {
@@ -130,9 +136,21 @@ impl Model {
         }
     }
 
-    /// The window under `p` while the region mode snaps to windows.
+    /// The smallest sub-region (or window fallback) under `p` while the region mode snaps.
     fn snapped(&self, p: Pt) -> Option<Rect> {
-        if self.snap { self.window_under(p) } else { None }
+        if !self.snap {
+            return None;
+        }
+        let i = geom::window_at(p, &self.windows, &self.limit)?;
+        let owner = self.windows[i].hwnd;
+        let sub = self
+            .sub_rects
+            .iter()
+            .filter(|(h, r)| *h == owner && r.contains(p.0, p.1))
+            .map(|(_, r)| r.intersect(&self.limit))
+            .filter(|r| !r.is_empty())
+            .min_by_key(|r| i64::from(r.width()) * i64::from(r.height()));
+        sub.or_else(|| geom::window_region(&self.windows[i], &self.limit))
     }
 
     #[cfg(test)]
@@ -397,5 +415,22 @@ mod tests {
         m.pointer_moved((1000, 500));
         assert_eq!(m.full_screen(), Outcome::Take(Rect::new(0, 0, 1920, 1080)));
         assert_eq!(Model::new(Vec::new(), Vec::new()).full_screen(), Outcome::Pending, "no monitor, nothing to take");
+    }
+
+    #[test]
+    fn region_mode_snaps_to_smallest_sub_region_while_window_mode_keeps_full_window() {
+        let mut m = model();
+        // Window 0 is hwnd 11, rect (600, 300, 900, 500) in `model()`.
+        m.set_sub_regions(vec![
+            (11, Rect::new(610, 310, 890, 490)),
+            (11, Rect::new(620, 320, 740, 400)),
+        ]);
+        m.pointer_moved((650, 350));
+        assert_eq!(m.highlight(), Some(Rect::new(620, 320, 740, 400)), "Region picks smallest sub-region");
+        m.pointer_moved((820, 440));
+        assert_eq!(m.highlight(), Some(Rect::new(610, 310, 890, 490)), "Region falls back to enclosing sub-region");
+        m.set_mode(Mode::Window);
+        m.pointer_moved((650, 350));
+        assert_eq!(m.highlight(), Some(Rect::new(600, 300, 900, 500)), "Window keeps full window bounds");
     }
 }

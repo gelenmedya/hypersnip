@@ -25,6 +25,13 @@ pub struct OverlayView {
     last: Option<Pt>,
     /// Where the pointer is over this overlay (window px), for the drawn cross; `None` while it is over another monitor.
     pointer: Option<Point<Pixels>>,
+    scroll_accum: f32,
+    scroll_streak: u8,
+    last_scroll: Option<std::time::Instant>,
+    last_rclick: Option<(std::time::Instant, (f32, f32))>,
+    rdrag_active: bool,
+    pen_hold_gen: u64,
+    pen_hold_at: Option<(f32, f32)>,
     _sub: Subscription,
 }
 
@@ -32,7 +39,7 @@ impl OverlayView {
     pub fn new(ix: usize, state: Entity<State>, image: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
         // every overlay redraws when the model changes (a drag that began on another monitor shows here too)
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
-        OverlayView { ix, state, image, last: None, pointer: None, _sub: sub }
+        OverlayView { ix, state, image, last: None, pointer: None, scroll_accum: 0.0, scroll_streak: 0, last_scroll: None, last_rclick: None, rdrag_active: false, pen_hold_gen: 0, pen_hold_at: None, _sub: sub }
     }
 
     /// The window is going: its picture leaves the toolkit's atlas now (a screen is tens of megabytes).
@@ -64,7 +71,47 @@ impl OverlayView {
         }
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
+            super::annot_hover(Some(p), cx);
             super::annot_pointer(Ptr::Move, p, shift, cx);
+            // Hold-to-Smooth: holding still at the end of a Pencil stroke for >= 380ms upgrades its draft to smooth level 5.
+            let is_pen_draft = self.state.read(cx).annot.as_ref().is_some_and(|a| {
+                matches!(&a.doc.draft, Some(it) if matches!(&it.kind, crate::annot::model::Kind::Pencil { pts, smooth, .. } if pts.len() >= 4 && *smooth < 5))
+            });
+            if is_pen_draft {
+                let moved = self.pen_hold_at.is_none_or(|q| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) >= 16.0);
+                if moved {
+                    self.pen_hold_at = Some(p);
+                    self.pen_hold_gen = self.pen_hold_gen.wrapping_add(1);
+                    let hold_gen = self.pen_hold_gen;
+                    let view = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(380)).await;
+                        let _ = cx.update(|cx| {
+                            let Some(v) = view.upgrade() else { return };
+                            if v.read(cx).pen_hold_gen != hold_gen {
+                                return;
+                            }
+                            v.update(cx, |this, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    if let Some(a) = s.annot.as_mut()
+                                        && let Some(draft) = a.doc.draft.as_mut()
+                                        && let crate::annot::model::Kind::Pencil { pts, smooth, .. } = &mut draft.kind
+                                        && pts.len() >= 4
+                                        && *smooth < 5
+                                    {
+                                        *smooth = 5;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        });
+                    })
+                    .detach();
+                }
+            } else {
+                self.pen_hold_at = None;
+                self.pen_hold_gen = self.pen_hold_gen.wrapping_add(1);
+            }
             return;
         }
         let p = self.to_screen(pos, cx);
@@ -78,10 +125,10 @@ impl OverlayView {
         });
     }
 
-    fn pressed(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+    fn pressed(&mut self, pos: Point<Pixels>, shift: bool, alt: bool, click_count: usize, cx: &mut Context<Self>) {
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
-            super::annot_pointer(Ptr::Down, p, shift, cx);
+            super::annot_pointer_opts(Ptr::Down, p, shift, alt, click_count, cx);
             return;
         }
         let p = self.to_screen(pos, cx);
@@ -93,6 +140,8 @@ impl OverlayView {
     }
 
     fn released(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        self.pen_hold_at = None;
+        self.pen_hold_gen = self.pen_hold_gen.wrapping_add(1);
         if self.annotating(cx) {
             let p = self.to_screen_f(pos, cx);
             super::annot_pointer(Ptr::Up, p, shift, cx);
@@ -113,16 +162,37 @@ impl OverlayView {
         }
     }
 
-    fn cancelled(&mut self, cx: &mut Context<Self>) {
+    fn cancelled(&mut self, pos: Point<Pixels>, click_count: usize, cx: &mut Context<Self>) {
         if self.annotating(cx) {
-            // (a right click is Escape: it ends the typing, then the selection, and only then the snip)
-            cx.defer(|cx| super::annot_command(crate::annot::input::Command::Escape, cx));
+            let p = self.to_screen_f(pos, cx);
+            // Right-press ON an object selects and starts dragging it immediately (no color cycle).
+            if super::annot_right_down(p, cx) {
+                self.rdrag_active = true;
+                self.last_rclick = None;
+                return;
+            }
+            let now = std::time::Instant::now();
+            let double = click_count >= 2
+                || self.last_rclick.is_some_and(|(t, q)| {
+                    now.duration_since(t).as_millis() < 360 && ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)) <= 64.0
+                });
+            self.last_rclick = if double { None } else { Some((now, p)) };
+            cx.defer(move |cx| super::annot_right_click(p, double, cx));
             return;
         }
         self.state.update(cx, |s, _| {
             s.model.cancel();
         });
         cx.defer(super::cancel);
+    }
+
+    fn right_released(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        if !self.rdrag_active {
+            return;
+        }
+        self.rdrag_active = false;
+        let p = self.to_screen_f(pos, cx);
+        super::annot_pointer(Ptr::Up, p, shift, cx);
     }
 }
 
@@ -141,7 +211,7 @@ impl Render for OverlayView {
             let m = st.model.monitors()[self.ix];
             match st.annot.as_ref() {
                 // (annotating: the snip's rectangle is the clear one, with its handles, and the annotations over it)
-                Some(a) => (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(annotate::layer(a, m, w, h, accent_colour)), annotate::sel_handles(&a.doc, m, accent_colour)),
+                Some(a) => (m, Some(a.doc.sel), st.model.limit(), st.model.mode(), false, true, Some(annotate::layer(a, &st.sources, m, w, h, accent_colour)), annotate::sel_handles(&a.doc, m, accent_colour)),
                 None => (m, st.model.highlight(), st.model.limit(), st.model.mode(), st.model.dragging(), false, None, Vec::new()),
             }
         };
@@ -157,16 +227,17 @@ impl Render for OverlayView {
             .bg(black())
             .cursor_crosshair()
             .child(img(self.image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
-        for (x, y, sw, sh) in plan::dim_strips(w, h, hole) {
-            root = root.child(div().absolute().left(px(x)).top(px(y)).w(px(sw)).h(px(sh)).bg(dim));
+        if plan::should_dim(mode, dragging, annotating) {
+            for (x, y, sw, sh) in plan::dim_strips(w, h, hole) {
+                root = root.child(div().absolute().left(px(x)).top(px(y)).w(px(sw)).h(px(sh)).bg(dim));
+            }
         }
         // (annotating: the outline is painted by the annotation layer, whole and clipped by the window, so that the edge where a
         // snip crosses from one monitor to the next is not drawn as if it were the snip's own)
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)).filter(|_| !annotating) {
-            // the outline: thicker around a window (it points at a thing) than around a region that is being dragged
-            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent(cx));
-            let thing = !annotating && (mode == model::Mode::Window || (mode == model::Mode::Region && !dragging));
-            root = root.child(if thing { outline.border_4() } else { outline.border_1() });
+            // Clean solid border when hovering a window/sub-region or dragging a region (no thick dashed pre-capture outline).
+            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent(cx)).border_2();
+            root = root.child(outline);
         }
         if let Some(r) = target {
             // the label goes to the overlay that holds its corner
@@ -203,19 +274,88 @@ impl Render for OverlayView {
         root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, ev.modifiers.shift, cx)))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered && this.pointer.take().is_some() {
+                    if this.annotating(cx) {
+                        super::annot_hover(None, cx);
+                    }
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.pressed(ev.position, ev.modifiers.shift, cx);
+                    this.pressed(ev.position, ev.modifiers.shift, ev.modifiers.alt, ev.click_count, cx);
                 }),
             )
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| this.cancelled(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| this.cancelled(ev.position, ev.click_count, cx)))
+            .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.right_released(ev.position, ev.modifiers.shift, cx)))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.right_released(ev.position, ev.modifiers.shift, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, ev.modifiers.shift, cx)))
             // (a drag is delivered to the window it began in, also when the button comes up beyond its edge)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.released(ev.position, ev.modifiers.shift, cx)))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if !this.annotating(cx) {
+                    return;
+                }
+                let (is_lines, dx, dy) = match ev.delta {
+                    ScrollDelta::Lines(p) => (true, p.x, p.y),
+                    ScrollDelta::Pixels(p) => (false, f32::from(p.x), f32::from(p.y)),
+                };
+                // On Windows Shift+Wheel (and Ctrl+Shift+Wheel) often arrives on the horizontal axis `dx`.
+                let raw = if dy.is_finite() && dy != 0.0 {
+                    dy
+                } else if dx.is_finite() && dx != 0.0 {
+                    dx
+                } else {
+                    0.0
+                };
+                if raw == 0.0 {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let dt_ms = this.last_scroll.map_or(500, |t| now.duration_since(t).as_millis() as u64);
+                let sign = if is_lines && raw.abs() >= 1.0 {
+                    // Discrete hardware mouse notch: strictly 1 detent per event, no residual carry-over.
+                    this.scroll_accum = 0.0;
+                    if dt_ms > 220 {
+                        this.scroll_streak = 0;
+                    }
+                    raw.signum()
+                } else {
+                    // Precision touchpad or fractional pixel delta: accumulate until 0.85 detent.
+                    let unit_delta = if is_lines { raw } else { raw / 120.0 };
+                    if dt_ms > 220 || (this.scroll_accum != 0.0 && this.scroll_accum.signum() != unit_delta.signum()) {
+                        this.scroll_accum = 0.0;
+                        this.scroll_streak = 0;
+                    }
+                    this.scroll_accum += unit_delta;
+                    if this.scroll_accum.abs() < 0.85 {
+                        return;
+                    }
+                    let s = this.scroll_accum.signum();
+                    this.scroll_accum = 0.0;
+                    s
+                };
+                this.scroll_streak = if dt_ms < 70 { this.scroll_streak.saturating_add(1) } else { 1 };
+                this.last_scroll = Some(now);
+                let ctrl = ev.modifiers.control;
+                let shift = ev.modifiers.shift;
+                // Discrete/modifier cycles always advance strictly 1 step per notch; plain sizes ramp 1..=5 on rapid clicks.
+                let step = if shift || ctrl {
+                    sign
+                } else {
+                    let mult = match this.scroll_streak {
+                        0 | 1 => 1.0,
+                        2 => 2.0,
+                        3 => 3.0,
+                        4 => 4.0,
+                        _ => 5.0,
+                    };
+                    sign * mult
+                };
+                let p = this.to_screen_f(ev.position, cx);
+                let mods = crate::annot::model::WheelMods { ctrl, shift };
+                super::annot_wheel(step, mods, Some(p), cx);
+            }))
     }
 }
 

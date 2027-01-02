@@ -32,18 +32,29 @@
 //! snip (`rf-win/src/snip/escape.rs`, which grabbed Escape alone), the same code made to carry three keys.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, GetDC, GetDeviceCaps, HBRUSH, HDC, LOGPIXELSY, OUT_DEFAULT_PRECIS,
+    ReleaseDC, SetBkColor, SetTextColor,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, GetKeyboardLayout, SetFocus, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GWLP_WNDPROC, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+use windows::core::w;
 
 use crate::annot::input::KeyInput;
 
@@ -247,8 +258,8 @@ fn annot_wants(vk: u32, m: Mods) -> bool {
         return false;
     }
     if m.ctrl {
-        // Ctrl+Z, Y, C, S: undo, redo, copy, save. Every other chord (Ctrl+V, Ctrl+W, Ctrl+Tab...) is the program underneath's
-        return matches!(vk, 0x5A | 0x59 | 0x43 | 0x53);
+        // Ctrl+Z, Y, C, S, D: undo, redo, copy, save, duplicate. Every other chord (Ctrl+V, Ctrl+W, Ctrl+Tab...) is the program underneath's
+        return matches!(vk, 0x5A | 0x59 | 0x43 | 0x53 | 0x44);
     }
     true
 }
@@ -285,12 +296,452 @@ impl AnnotKeys {
         if self.events.len() >= EVENTS_MAX {
             self.events.pop_front();
         }
-        self.events.push_back(KeyInput { vk, ctrl: m.ctrl, shift: m.shift, text });
+        self.events.push_back(KeyInput { vk, ctrl: m.ctrl, shift: m.shift, text, sel_range: None });
         true
     }
 }
 
 static ANNOT: Mutex<Option<AnnotKeys>> = Mutex::new(None);
+/// Floating topmost Win32 container + real `EDIT` child control so Vietnamese IMEs
+/// see native `WM_GETTEXT`/`EM_GETSEL` and on-screen caret coordinates while typing.
+static SINK_HWND: AtomicIsize = AtomicIsize::new(0);
+static EDIT_HWND: AtomicIsize = AtomicIsize::new(0);
+static PREV_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+static DARK_BRUSH: OnceLock<isize> = OnceLock::new();
+static EDIT_FONT: OnceLock<isize> = OnceLock::new();
+
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
+
+/// Creates and caches a DPI-aware ClearType Segoe UI 14pt font for the floating Win32 `EDIT` control.
+fn edit_font_handle() -> isize {
+    *EDIT_FONT.get_or_init(|| unsafe {
+        let hdc = GetDC(None);
+        let dpi = if !hdc.0.is_null() {
+            let d = GetDeviceCaps(Some(hdc), LOGPIXELSY);
+            let _ = ReleaseDC(None, hdc);
+            if d > 0 { d } else { 96 }
+        } else {
+            96
+        };
+        let height = -((14 * dpi + 36) / 72).max(18);
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        )
+        .0 as isize
+    })
+}
+static SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYNCING_EDIT: AtomicBool = AtomicBool::new(false);
+static PREV_FG: AtomicIsize = AtomicIsize::new(0);
+static LAST_EDIT_ID: AtomicU32 = AtomicU32::new(0);
+static SINK_INIT: Mutex<Option<(String, Option<(i32, i32, i32, i32)>)>> = Mutex::new(None);
+
+const WM_SINK_ON: u32 = WM_APP + 1;
+const WM_SINK_OFF: u32 = WM_APP + 2;
+const EN_CHANGE: u32 = 0x0300;
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_WANTRETURN: u32 = 0x1000;
+const ID_EDIT: usize = 101;
+const VK_BACK_U32: u32 = 0x08;
+const VK_RETURN_U32: u32 = 0x0D;
+const VK_ESCAPE_U32: u32 = 0x1B;
+/// Synthetic virtual-key code emitted on `EN_CHANGE` carrying the full UTF-16 text of the floating `EDIT`.
+pub const VK_SET_TEXT: u32 = 0xE8;
+
+thread_local! {
+    static PENDING_SURROGATE: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+fn push_annot_event(ev: KeyInput) {
+    if let Some(k) = ANNOT.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        if k.events.len() >= EVENTS_MAX {
+            k.events.pop_front();
+        }
+        k.events.push_back(ev);
+    }
+}
+
+fn decode_utf16_unit(unit: u16) -> Option<String> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        PENDING_SURROGATE.with(|c| c.set(unit));
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        let high = PENDING_SURROGATE.with(|c| c.replace(0));
+        if high == 0 {
+            return None;
+        }
+        return String::from_utf16(&[high, unit]).ok();
+    }
+    PENDING_SURROGATE.with(|c| c.set(0));
+    char::from_u32(u32::from(unit)).map(|c| c.to_string())
+}
+
+fn read_edit_text(edit: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(edit) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = unsafe { GetWindowTextW(edit, &mut buf) };
+    if got <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..got as usize]).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn utf16_range_to_normalized_char_range(edit: HWND, sel_start: u32, sel_end: u32) -> Option<(usize, usize)> {
+    if sel_start >= sel_end {
+        return None;
+    }
+    let len = unsafe { GetWindowTextLengthW(edit) };
+    if len <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = unsafe { GetWindowTextW(edit, &mut buf) };
+    if got <= 0 {
+        return None;
+    }
+    let slice = &buf[..got as usize];
+    let mut i = 0usize;
+    let mut ch_pos = 0usize;
+    let mut s_ch = None;
+    let mut e_ch = None;
+    let ss = sel_start as usize;
+    let se = sel_end as usize;
+    while i < slice.len() {
+        if s_ch.is_none() && i >= ss {
+            s_ch = Some(ch_pos);
+        }
+        if e_ch.is_none() && i >= se {
+            e_ch = Some(ch_pos);
+            break;
+        }
+        let u = slice[i];
+        if u == b'\r' as u16 && slice.get(i + 1) == Some(&(b'\n' as u16)) {
+            i += 2;
+        } else if (0xD800..=0xDBFF).contains(&u) && slice.get(i + 1).is_some_and(|l| (0xDC00..=0xDFFF).contains(l)) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        ch_pos += 1;
+    }
+    let s = s_ch.unwrap_or(ch_pos);
+    let e = e_ch.unwrap_or(ch_pos);
+    (s < e).then_some((s, e))
+}
+
+fn to_crlf_wide(s: &str) -> Vec<u16> {
+    let norm = s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    norm.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn position_sink_window(hwnd: HWND, screen_rect: Option<(i32, i32, i32, i32)>) {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(640);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(480);
+    let (ax, ay, aw, ah) = screen_rect.unwrap_or((vx + vw / 2 - 170, vy + vh / 2 - 42, 340, 84));
+    let w = aw.max(340).min((vw - 16).max(340));
+    let h = ah.max(84).min(220);
+    let mut x = ax;
+    // Place just below the text anchor so the user sees both the canvas preview and the live EDIT + IME popup clearly.
+    let mut y = ay + ah + 8;
+    if y + h > vy + vh - 8 {
+        y = ay - h - 8;
+    }
+    x = x.clamp(vx + 8, (vx + vw - w - 8).max(vx + 8));
+    y = y.clamp(vy + 8, (vy + vh - h - 8).max(vy + 8));
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    }
+}
+
+unsafe extern "system" fn edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let prev = PREV_EDIT_PROC.load(Ordering::Acquire);
+    if msg == WM_KEYDOWN {
+        let vk = wp.0 as u32;
+        let shift = mod_down(VK_SHIFT.0);
+        let ctrl = mod_down(VK_CONTROL.0);
+        if vk == VK_RETURN_U32 && !shift && !ctrl {
+            push_annot_event(KeyInput { vk: VK_RETURN_U32, ctrl: false, shift: false, text: String::new(), sel_range: None });
+            return LRESULT(0);
+        }
+        if vk == VK_ESCAPE_U32 && !ctrl {
+            push_annot_event(KeyInput { vk: VK_ESCAPE_U32, ctrl: false, shift: false, text: String::new(), sel_range: None });
+            return LRESULT(0);
+        }
+        // Forward Save (Ctrl+S), empty-selection Copy (Ctrl+C), and text format shortcuts
+        // (Ctrl+B/I/U/Shift+U, Ctrl+[/\/], Ctrl+1..5) to the snip session;
+        // keep Ctrl+Z/Ctrl+Y native inside the floating EDIT so undo edits text instead of discarding the whole item.
+        if ctrl && !mod_down(VK_MENU.0) {
+            if matches!(vk, 0x53 | 0x42 | 0x49 | 0x55 | 0xDB | 0xDC | 0xDD | 0x31..=0x35) {
+                let sel_range = if matches!(vk, 0x42 | 0x49 | 0x55) {
+                    let mut sel_start: u32 = 0;
+                    let mut sel_end: u32 = 0;
+                    unsafe {
+                        let _ = SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut sel_start as *mut u32 as usize)), Some(LPARAM(&mut sel_end as *mut u32 as isize)));
+                    }
+                    utf16_range_to_normalized_char_range(hwnd, sel_start, sel_end)
+                } else {
+                    None
+                };
+                push_annot_event(KeyInput { vk, ctrl: true, shift, text: String::new(), sel_range });
+                return LRESULT(0);
+            }
+            if vk == 0x43 {
+                let mut sel_start: u32 = 0;
+                let mut sel_end: u32 = 0;
+                unsafe {
+                    let _ = SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut sel_start as *mut u32 as usize)), Some(LPARAM(&mut sel_end as *mut u32 as isize)));
+                }
+                if sel_start == sel_end {
+                    push_annot_event(KeyInput { vk, ctrl: true, shift: false, text: String::new(), sel_range: None });
+                    return LRESULT(0);
+                }
+            }
+        }
+    }
+    // Suppress control-key WM_CHAR emissions (e.g. Ctrl+I emitting ASCII Tab 0x09, Ctrl+B/U beeps).
+    if msg == WM_CHAR && mod_down(VK_CONTROL.0) && !mod_down(VK_MENU.0) {
+        return LRESULT(0);
+    }
+    if prev != 0 {
+        let f: WNDPROC = unsafe { std::mem::transmute(prev) };
+        unsafe { CallWindowProcW(f, hwnd, msg, wp, lp) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+}
+
+unsafe extern "system" fn sink_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_SINK_ON => {
+            if MODE.load(Ordering::Acquire) != 2 {
+                SINK_ACTIVE.store(false, Ordering::Release);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                return LRESULT(0);
+            }
+            let init = SINK_INIT.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let (initial_text, rect) = init.unwrap_or_default();
+            let edit = HWND(EDIT_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() && fg != hwnd && fg != edit {
+                    PREV_FG.store(fg.0 as isize, Ordering::Release);
+                }
+                if !edit.0.is_null() {
+                    SYNCING_EDIT.store(true, Ordering::Release);
+                    let wide = to_crlf_wide(&initial_text);
+                    let _ = SetWindowTextW(edit, windows::core::PCWSTR(wide.as_ptr()));
+                    let end = wide.len().saturating_sub(1);
+                    let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                    SYNCING_EDIT.store(false, Ordering::Release);
+                }
+                position_sink_window(hwnd, rect);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                crate::snip::place::take_front(hwnd.0 as isize);
+                if !edit.0.is_null() {
+                    let _ = SetFocus(Some(edit));
+                } else {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                let fg_now = GetForegroundWindow();
+                let focused = fg_now == hwnd || (!edit.0.is_null() && fg_now == edit);
+                SINK_ACTIVE.store(focused, Ordering::Release);
+                if !focused {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SINK_OFF => {
+            SINK_ACTIVE.store(false, Ordering::Release);
+            PENDING_SURROGATE.with(|c| c.set(0));
+            let edit = HWND(EDIT_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
+            unsafe {
+                let fg = GetForegroundWindow();
+                let is_fg = fg == hwnd || (!edit.0.is_null() && fg == edit);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                if is_fg {
+                    let prev = PREV_FG.swap(0, Ordering::AcqRel);
+                    if prev != 0 {
+                        crate::snip::place::take_front(prev);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let edit = HWND(EDIT_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
+            if !edit.0.is_null() {
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    if GetClientRect(hwnd, &mut rc).is_ok() {
+                        let pad = 10;
+                        let w = (rc.right - rc.left - pad * 2).max(1);
+                        let h = (rc.bottom - rc.top - pad * 2).max(1);
+                        let _ = SetWindowPos(edit, None, pad, pad, w, h, SWP_NOACTIVATE);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wp.0 as *mut core::ffi::c_void);
+            unsafe {
+                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F2_F2F2));
+                SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x0022_2222));
+            }
+            match DARK_BRUSH.get().copied() {
+                Some(b) if b != 0 => LRESULT(b),
+                _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+        WM_COMMAND => {
+            let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+            let ctrl_id = wp.0 & 0xFFFF;
+            if ctrl_id == ID_EDIT && code == EN_CHANGE && !SYNCING_EDIT.load(Ordering::Acquire) {
+                let edit = HWND(EDIT_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
+                if !edit.0.is_null() {
+                    let full = read_edit_text(edit);
+                    push_annot_event(KeyInput { vk: VK_SET_TEXT, ctrl: false, shift: false, text: full, sel_range: None });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(s) = decode_utf16_unit(wp.0 as u16) {
+                let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    push_annot_event(KeyInput { vk: 0xE7, ctrl: false, shift: false, text: clean, sel_range: None });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wp.0 as u32;
+            let altgr = mod_down(VK_RMENU.0) && mod_down(VK_LCONTROL.0);
+            let alt = msg == WM_SYSKEYDOWN && !altgr;
+            let ctrl = mod_down(VK_CONTROL.0) && !altgr;
+            let shift = mod_down(VK_SHIFT.0);
+            if alt {
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            if ctrl && matches!(vk, 0x5A | 0x59 | 0x43 | 0x53) {
+                push_annot_event(KeyInput { vk, ctrl: true, shift, text: String::new(), sel_range: None });
+                return LRESULT(0);
+            }
+            match vk {
+                VK_BACK_U32 | VK_RETURN_U32 | VK_ESCAPE_U32 => {
+                    push_annot_event(KeyInput { vk, ctrl: false, shift, text: String::new(), sel_range: None });
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn create_ime_sink() -> (HWND, HWND) {
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap_or_default();
+        // Keep the class background brush alive for the process lifetime so repeated RegisterClassW calls never dangle.
+        let brush_raw = *DARK_BRUSH.get_or_init(|| CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0022_2222)).0 as isize);
+        let brush = HBRUSH(brush_raw as *mut core::ffi::c_void);
+        let class = w!("hypersnip.ImeSink");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(sink_wndproc),
+            hInstance: inst.into(),
+            lpszClassName: class,
+            hbrBackground: brush,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let sink = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class,
+            w!("Text"),
+            WS_POPUP | WS_BORDER,
+            -32000,
+            -32000,
+            340,
+            84,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .unwrap_or_default();
+        if sink.0.is_null() {
+            return (sink, HWND::default());
+        }
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(sink, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *const core::ffi::c_void, core::mem::size_of::<i32>() as u32);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(sink, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const core::ffi::c_void, core::mem::size_of_val(&corner) as u32);
+        let edit_style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
+        let edit = CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            edit_style,
+            10,
+            10,
+            320,
+            64,
+            Some(sink),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT as *mut core::ffi::c_void)),
+            Some(inst.into()),
+            None,
+        )
+        .unwrap_or_default();
+        if !edit.0.is_null() {
+            let f = edit_font_handle();
+            if f != 0 {
+                let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(f as usize)), Some(LPARAM(1)));
+            }
+            let _ = SendMessageW(edit, EM_SETMARGINS, Some(WPARAM(EC_LEFTMARGIN | EC_RIGHTMARGIN)), Some(LPARAM(((6 << 16) | 6) as isize)));
+            let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_wndproc as *const () as usize as isize);
+            PREV_EDIT_PROC.store(prev, Ordering::Release);
+            let _ = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+        }
+        (sink, edit)
+    }
+}
+
+fn post_sink(msg: u32) {
+    let h = SINK_HWND.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 /// The mode now, 0 when the interface thread has stopped beating (the hook then takes nothing).
 fn live_mode() -> u8 {
@@ -382,6 +833,16 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     if code >= 0 && lp.0 != 0 {
         let mode = live_mode();
         if mode != 0 {
+            if mode == 2 && SINK_ACTIVE.load(Ordering::Acquire) {
+                let sink = SINK_HWND.load(Ordering::Acquire);
+                let edit = EDIT_HWND.load(Ordering::Acquire);
+                let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                if (sink != 0 && fg == sink) || (edit != 0 && fg == edit) {
+                    // Let Vietnamese IMEs interact directly with the real Win32 EDIT.
+                    return unsafe { CallNextHookEx(None, code, wp, lp) };
+                }
+                SINK_ACTIVE.store(false, Ordering::Release);
+            }
             // SAFETY: `lp` is what the system gave a low-level keyboard hook
             if unsafe { annot_taken(mode, wp, lp) } {
                 return LRESULT(1);
@@ -427,6 +888,13 @@ impl KeyGrab {
             unsafe {
                 let _ = PeekMessageW(&mut probe, None, 0, 0, PM_NOREMOVE);
             }
+            let (sink, edit) = create_ime_sink();
+            if !sink.0.is_null() {
+                SINK_HWND.store(sink.0 as isize, Ordering::Release);
+            }
+            if !edit.0.is_null() {
+                EDIT_HWND.store(edit.0 as isize, Ordering::Release);
+            }
             let _ = tx.send(Some(unsafe { GetCurrentThreadId() }));
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -435,6 +903,17 @@ impl KeyGrab {
                     DispatchMessageW(&msg);
                 }
             }
+            SINK_ACTIVE.store(false, Ordering::Release);
+            LAST_EDIT_ID.store(0, Ordering::Release);
+            if !sink.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(sink);
+                }
+            }
+            // Clear handles & original proc AFTER DestroyWindow so WM_DESTROY/WM_NCDESTROY forward properly.
+            EDIT_HWND.store(0, Ordering::Release);
+            SINK_HWND.store(0, Ordering::Release);
+            PREV_EDIT_PROC.store(0, Ordering::Release);
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
@@ -468,15 +947,40 @@ impl KeyGrab {
         MODE.store(1, Ordering::Release);
     }
 
-    /// A text starts or stops being typed (then each key also carries its characters).
+    /// A text starts, switches target (`edit_id`), or stops being typed (shows/hides the floating Win32 `EDIT` near `screen_rect`).
+    pub fn set_typing_box(&self, typing: bool, edit_id: Option<u32>, initial_text: &str, screen_rect: Option<(i32, i32, i32, i32)>) {
+        let prev = MODE.swap(if typing { 2 } else { 1 }, Ordering::AcqRel);
+        if prev == 0 {
+            MODE.store(0, Ordering::Release);
+            return;
+        }
+        if typing {
+            let id = edit_id.unwrap_or(0);
+            let prev_id = LAST_EDIT_ID.swap(id, Ordering::AcqRel);
+            if prev != 2 || prev_id != id {
+                *SINK_INIT.lock().unwrap_or_else(|p| p.into_inner()) = Some((initial_text.to_string(), screen_rect));
+                post_sink(WM_SINK_ON);
+            }
+        } else if prev == 2 {
+            LAST_EDIT_ID.store(0, Ordering::Release);
+            SINK_ACTIVE.store(false, Ordering::Release);
+            post_sink(WM_SINK_OFF);
+        }
+    }
+
+    /// Compat helper for toggling typing without initial text.
+    #[allow(dead_code)]
     pub fn set_typing(&self, typing: bool) {
-        let _ = MODE.compare_exchange(if typing { 1 } else { 2 }, if typing { 2 } else { 1 }, Ordering::AcqRel, Ordering::Acquire);
+        self.set_typing_box(typing, None, "", None);
     }
 }
 
 /// Every key goes through to the system again (Drop does it too).
 fn end_annotate() {
     MODE.store(0, Ordering::Release);
+    if SINK_ACTIVE.swap(false, Ordering::AcqRel) {
+        post_sink(WM_SINK_OFF);
+    }
     *ANNOT.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
@@ -619,7 +1123,7 @@ mod tests {
             assert!(k.on_key(false, vk, true, plain(), String::new), "{vk:#x}");
         }
         assert_eq!(k.events.len(), 8);
-        assert_eq!(k.events[0], KeyInput { vk: 0x52, ctrl: false, shift: false, text: String::new() });
+        assert_eq!(k.events[0], KeyInput { vk: 0x52, ctrl: false, shift: false, text: String::new(), sel_range: None });
         // their releases are taken too
         assert!(k.on_key(false, 0x52, false, plain(), String::new));
         assert!(!k.on_key(false, 0x52, false, plain(), String::new), "a second release is nobody's");
@@ -639,10 +1143,10 @@ mod tests {
         for vk in [0x56, 0x57, 0x41, 0x58, 0x09] {
             assert!(!k.on_key(false, vk, true, ctrl(), String::new), "Ctrl+{vk:#x}");
         }
-        for vk in [0x5A, 0x59, 0x43, 0x53] {
+        for vk in [0x5A, 0x59, 0x43, 0x53, 0x44] {
             assert!(k.on_key(false, vk, true, ctrl(), String::new), "Ctrl+{vk:#x}");
         }
-        assert!(k.events.len() == 4 && k.events.iter().all(|e| e.ctrl));
+        assert!(k.events.len() == 5 && k.events.iter().all(|e| e.ctrl));
         // and an unseen release of a passed key passes
         assert!(!k.on_key(false, 0x56, false, plain(), String::new));
     }

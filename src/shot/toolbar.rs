@@ -15,7 +15,6 @@ use gpui_kit::*;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use super::State;
 use super::bar::{self, Colors, PopupGlass};
@@ -31,12 +30,40 @@ fn modes() -> [(Mode, IconName, &'static str, &'static str); 3] {
     ]
 }
 
-/// The logo's mark the bar starts with (scissors in four screen corners, without its tile: it reads on the glass).
-const LOGO: &[u8] = include_bytes!("../../assets/hypersnip-mark.png");
+/// Monochrome 20x20 viewfinder/camera mark matching the toolbar's icon style.
+fn viewfinder_logo(col: Hsla) -> impl IntoElement {
+    let corner = |t: Option<f32>, b: Option<f32>, l: Option<f32>, r: Option<f32>| {
+        div()
+            .absolute()
+            .size(px(5.5))
+            .when_some(t, |d, v| d.top(px(v)).border_t_2())
+            .when_some(b, |d, v| d.bottom(px(v)).border_b_2())
+            .when_some(l, |d, v| d.left(px(v)).border_l_2())
+            .when_some(r, |d, v| d.right(px(v)).border_r_2())
+            .border_color(col)
+    };
+    h_flex()
+        .size(px(24.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .relative()
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(corner(Some(0.), None, Some(0.), None))
+                .child(corner(Some(0.), None, None, Some(0.)))
+                .child(corner(None, Some(0.), Some(0.), None))
+                .child(corner(None, Some(0.), None, Some(0.)))
+                .child(div().size(px(6.)).rounded_full().border_2().border_color(col)),
+        )
+}
 
 pub struct ToolbarView {
     state: Entity<State>,
-    logo: Arc<Image>,
     /// How wide the bar's parts came out in the last frame, logical px (0 before the first one).
     content: Rc<Cell<f32>>,
     /// The window has its place: from then on it is kept as wide as its parts.
@@ -60,7 +87,7 @@ impl ToolbarView {
     pub fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
         let hwnd = super::hwnd_of(window);
-        ToolbarView { state, logo: Arc::new(Image::from_bytes(ImageFormat::PNG, LOGO.to_vec())), content: Rc::new(Cell::new(0.0)), placed: false, refits: 0, hwnd, popup: PopupGlass::none(), _watch: None, _sub: sub }
+        ToolbarView { state, content: Rc::new(Cell::new(0.0)), placed: false, refits: 0, hwnd, popup: PopupGlass::none(), _watch: None, _sub: sub }
     }
 
     /// The window has its place and is shown: the glass goes behind it. A window that cannot get glass keeps the plain fill.
@@ -159,6 +186,7 @@ impl Render for ToolbarView {
             );
         }
         let tools = !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.instant);
+        let cap_cursor = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.capture_cursor);
         let gif = self.state.read(cx).gif;
         let seconds = cx.try_global::<crate::settings::Settings>().map_or(5, |s| s.gif_seconds);
         let button = |id: &'static str| {
@@ -182,7 +210,7 @@ impl Render for ToolbarView {
             .items_center()
             .text_color(c.text)
             .text_size(px(13.))
-            .child(img(self.logo.clone()).size(px(24.)).flex_shrink_0())
+            .child(viewfinder_logo(c.text))
             .child(track)
             .child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(c.separator))
             .child(
@@ -235,6 +263,17 @@ impl Render for ToolbarView {
                     .child(Icon::new(if tools { IconName::PenTool } else { IconName::PenOff }).size(px(16.)))
                     .on_click(cx.listener(|_, _, _, cx| {
                         crate::settings::update(cx, |s| s.instant = !s.instant);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button("snip-cursor")
+                    .when(cap_cursor, move |d| d.bg(tint(0.16)).border_color(tint(0.85)).text_color(accent).hover(move |s| s.bg(tint(0.22))).active(move |s| s.bg(tint(0.30))))
+                    .when(!cap_cursor, move |d| d.border_color(transparent_black()).text_color(c.secondary).hover(move |s| s.bg(hover).text_color(c.text)).active(move |s| s.bg(pressed)))
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if cap_cursor { "Capture cursor: on" } else { "Capture cursor: off" }).build(w, cx))
+                    .child(Icon::new(IconName::MousePointer2).size(px(16.)))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        crate::settings::update(cx, |s| s.capture_cursor = !s.capture_cursor);
                         cx.notify();
                     })),
             )

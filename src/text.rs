@@ -244,13 +244,15 @@ pub fn tool_name(tool: Tool) -> &'static str {
         Tool::Number => t!("Numbered marker"),
         Tool::Censor => t!("Censor"),
         Tool::Spotlight => t!("Spotlight"),
+        Tool::Cursor => t!("Cursor stamp"),
         Tool::Crop => t!("Crop"),
         Tool::Picker => t!("Pick a colour"),
+        Tool::FormatPainter => t!("Format painter"),
     }
 }
-/// "Arrow (A)": the tool's name and the key that picks it.
+/// "Line (A)" or "Select (Space)": the tool's name and its shortcut hint.
 pub fn tool_tip(tool: Tool) -> String {
-    format!("{} ({})", tool_name(tool), tool.letter())
+    format!("{} ({})", tool_name(tool), tool.key_label())
 }
 pub fn censor_name(mode: CensorMode) -> &'static str {
     match mode {
