@@ -13,6 +13,7 @@ use super::bar::{self, Colors, PopupGlass};
 use super::finish::{self, FileBytes, Made};
 use super::plan::{self, Headline, Outcome};
 use crate::settings::Settings;
+use crate::snip::save::SaveError;
 use crate::text;
 
 pub struct NoticeView {
@@ -47,7 +48,8 @@ pub(super) fn subtitle(o: &Outcome, saving: bool) -> String {
     }
     match (&o.saved, o.size) {
         (Some(Ok(path)), _) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        (Some(Err(_)), _) => text::save_failed().to_string(),
+        (Some(Err(SaveError::ProjectMissing(project))), _) => text::not_saved_missing(project),
+        (Some(Err(SaveError::Failed(_))), _) => text::save_failed().to_string(),
         (None, Some((w, h))) => plan::size_text(w as i32, h as i32),
         (None, None) => String::new(),
     }
@@ -117,17 +119,19 @@ impl NoticeView {
         super::work_begin();
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new().name("hypersnip-save".into()).spawn(move || {
-            let _ = tx.send(finish::save_now(&file, &settings, &stem));
+            let saved = finish::save_now(&file, &settings, &stem);
+            crate::snip::save::open_saved(&settings, Some(&saved));
+            let _ = tx.send(saved);
         });
         if spawned.is_err() {
             self.saving = false;
-            self.outcome.saved = Some(Err("the save thread could not be started".into()));
+            self.outcome.saved = Some(Err(SaveError::Failed("the save thread could not be started".into())));
             cx.defer(super::work_end);
             return;
         }
         // (detached, not kept in `_tasks`: it must run to its end after the window has gone, to give the work back)
         cx.spawn(async move |this, cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("the save thread ended".to_string()));
+            let result = rx.await.unwrap_or_else(|_| Err(SaveError::Failed("the save thread ended".into())));
             if let Err(e) = &result {
                 log::warn!("the file could not be saved: {e}");
             }
@@ -153,6 +157,9 @@ impl Render for NoticeView {
         let good = !matches!(headline, Headline::NotCopied | Headline::Failed);
         let offer = plan::offers_save(&self.outcome) && !self.saving;
         let mark = if good { IconName::Check } else { IconName::X };
+        let failed = !self.saving && matches!(self.outcome.saved, Some(Err(_)));
+        let line: SharedString = subtitle(&self.outcome, self.saving).into();
+        let whole = line.clone();
         h_flex()
             .id("snip-notice")
             .font_family(super::ui_font(cx))
@@ -179,7 +186,16 @@ impl Render for NoticeView {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(headline_text(headline)))
-                    .child(div().truncate().text_size(px(12.)).text_color(c.secondary).child(subtitle(&self.outcome, self.saving))),
+                    .child(
+                        div()
+                            .id("snip-notice-line")
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(if failed { look.palette.danger } else { c.secondary })
+                            .child(line)
+                            // (a project's name and its folder are longer than the line)
+                            .when(failed, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(w, cx))),
+                    ),
             )
             .when(offer, |d| {
                 d.child(
@@ -224,9 +240,9 @@ mod tests {
     use crate::snip::clip::Written;
 
     // (explicit names: `use super::*` would bring in the toolkit's own `test` attribute through its glob and break `#[test]`)
-    use super::{Headline, Outcome, headline_text, subtitle};
+    use super::{Headline, Outcome, SaveError, headline_text, subtitle};
 
-    fn outcome(saved: Option<Result<PathBuf, String>>) -> Outcome {
+    fn outcome(saved: Option<Result<PathBuf, SaveError>>) -> Outcome {
         Outcome { size: Some((1280, 720)), copied: Ok(Written::All), saved, has_png: true }
     }
 
@@ -235,7 +251,9 @@ mod tests {
         assert_eq!(subtitle(&outcome(None), false), "1280 \u{d7} 720");
         let saved = outcome(Some(Ok(PathBuf::from("C:\\x\\Screen snip 2026-11-13 030405.png"))));
         assert_eq!(subtitle(&saved, false), "Screen snip 2026-11-13 030405.png");
-        assert_eq!(subtitle(&outcome(Some(Err("disk".into()))), false), "Could not save the file");
+        assert_eq!(subtitle(&outcome(Some(Err(SaveError::Failed("disk".into())))), false), "Could not save the file");
+        let kiosk = crate::settings::Project { name: "Kiosk".into(), folder: r"E:\kiosk\shots".into() };
+        assert_eq!(subtitle(&outcome(Some(Err(SaveError::ProjectMissing(kiosk)))), false), r"Not saved, folder missing: Kiosk (E:\kiosk\shots)");
         assert_eq!(subtitle(&outcome(None), true), "Saving…");
         let none = Outcome { size: None, copied: Err("x".into()), saved: None, has_png: false };
         assert_eq!(subtitle(&none, false), "");

@@ -5,7 +5,7 @@
 //! It never takes the foreground (see `mod.rs`): a click on a button is a click, and nothing changes hands.
 //!
 //! The look follows inalterm's controls: the logo, then the modes as one segmented track whose chosen part is outlined and written in
-//! the accent (a tint, not a block of colour), then the drawing-tools switch, the settings button and the close button. The window is
+//! the accent (a tint, not a block of colour), the project button when there are projects, then the drawing-tools switch, the settings button and the close button. The window is
 //! as wide as these (`plan::toolbar_width`, from the labels measured in its font), so nothing is left over. Hover and press tint every part, so a press always shows.
 
 use gpui_kit::assets::IconName;
@@ -54,6 +54,11 @@ pub fn labels_width(cx: &App) -> f32 {
     let ts = cx.text_system();
     let id = ts.resolve_font(&Font { weight: FontWeight::MEDIUM, ..font(super::ui_font(cx)) });
     modes().iter().flat_map(|(.., label, _)| label.chars()).map(|ch| ts.advance(id, px(13.), ch).map(|a| f32::from(a.width)).unwrap_or(7.5)).sum()
+}
+
+/// Whether the bar has the project button: only when there are projects.
+pub fn has_projects(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| !s.projects.is_empty())
 }
 
 impl ToolbarView {
@@ -105,6 +110,7 @@ impl ToolbarView {
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.model.set_mode(mode);
+            s.close_projects();
             cx.notify();
         });
     }
@@ -172,6 +178,32 @@ impl Render for ToolbarView {
                 .border_1()
                 .cursor_pointer()
         };
+        // the project whose folder saved files go to: a click opens the list under the bar
+        let project = has_projects(cx).then(|| {
+            let active = cx.try_global::<crate::settings::Settings>().and_then(|s| s.project());
+            let open = self.state.read(cx).projects.is_some();
+            let tip: SharedString = text::project_tip(active).into();
+            let name: SharedString = active.map_or_else(|| text::no_project().into(), |p| p.name.clone().into());
+            h_flex()
+                .id("snip-project")
+                .w(px(super::plan::PROJECT_BUTTON_W))
+                .h(px(36.))
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(7.))
+                .px(px(9.))
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .when(open, move |d| d.bg(tint(0.16)).border_color(tint(0.85)).text_color(accent).hover(move |s| s.bg(tint(0.22))).active(move |s| s.bg(tint(0.30))))
+                .when(!open, |d| d.border_color(c.separator).text_color(if active.is_some() { c.text } else { c.secondary }).hover(move |s| s.bg(hover).text_color(c.text)).active(move |s| s.bg(pressed)))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                .child(Icon::new(IconName::Folder).size(px(16.)).flex_shrink_0())
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(Icon::new(IconName::ChevronDown).size(px(12.)).flex_shrink_0())
+                .on_click(cx.listener(|this, _, _, cx| super::projects::toggle(&this.state, cx)))
+        });
         let parts = h_flex()
             .relative()
             .h_full()
@@ -185,6 +217,7 @@ impl Render for ToolbarView {
             .child(img(self.logo.clone()).size(px(24.)).flex_shrink_0())
             .child(track)
             .child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(c.separator))
+            .when_some(project, |d, project| d.child(project).child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(c.separator)))
             .child(
                 // the GIF switch: the region chosen next is recorded for the length beside it
                 button("snip-gif")
@@ -195,6 +228,7 @@ impl Render for ToolbarView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |s, cx| {
                             s.gif = !s.gif;
+                            s.close_projects();
                             cx.notify();
                         });
                     })),
@@ -222,6 +256,7 @@ impl Render for ToolbarView {
                         crate::settings::update(cx, |s| s.gif_seconds = crate::snip::gif::next_length(s.gif_seconds));
                         this.state.update(cx, |s, cx| {
                             s.gif = true;
+                            s.close_projects();
                             cx.notify();
                         });
                     })),
@@ -233,9 +268,12 @@ impl Render for ToolbarView {
                     .when(!tools, move |d| d.border_color(transparent_black()).text_color(c.secondary).hover(move |s| s.bg(hover).text_color(c.text)).active(move |s| s.bg(pressed)))
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if tools { text::tools_on() } else { text::tools_off() }).build(w, cx))
                     .child(Icon::new(if tools { IconName::PenTool } else { IconName::PenOff }).size(px(16.)))
-                    .on_click(cx.listener(|_, _, _, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         crate::settings::update(cx, |s| s.instant = !s.instant);
-                        cx.notify();
+                        this.state.update(cx, |s, cx| {
+                            s.close_projects();
+                            cx.notify();
+                        });
                     })),
             )
             .child(

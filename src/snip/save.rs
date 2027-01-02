@@ -4,6 +4,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::settings::{Project, Settings};
+
 /// A wall-clock time to the second, as the name carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalTime {
@@ -13,6 +15,30 @@ pub struct LocalTime {
     pub hour: u16,
     pub minute: u16,
     pub second: u16,
+}
+
+/// Why a file was not saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// The folder of the active project is not there.
+    ProjectMissing(Project),
+    /// Anything else, in words for the log.
+    Failed(String),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::ProjectMissing(p) => write!(f, "the folder of the project {:?} is missing: {}", p.name, p.folder),
+            SaveError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(e: std::io::Error) -> SaveError {
+        SaveError::Failed(e.to_string())
+    }
 }
 
 /// The file's name: `<stem> YYYY-MM-DD HHmmss.<ext>`, for 13 November 2026 at 02:15:30, the stem "Screen snip" and PNG:
@@ -74,6 +100,34 @@ pub fn write_to_path(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     f.write_all(bytes)?;
     f.flush()?;
     Ok(path.to_path_buf())
+}
+
+/// The file whose folder is to open after a save: only a saved one, and only while the setting is on.
+fn to_open<'a>(settings: &Settings, saved: Option<&'a Result<PathBuf, SaveError>>) -> Option<&'a Path> {
+    saved.and_then(|s| s.as_deref().ok()).filter(|_| settings.open_after_save)
+}
+
+/// Opens the folder of a file that was just saved, when the setting says so. Call it once per save, from the thread that saved and
+/// before that thread reports back: a `--snip` process may end right after.
+pub fn open_saved(settings: &Settings, saved: Option<&Result<PathBuf, SaveError>>) {
+    let Some(path) = to_open(settings, saved) else { return };
+    // (a scripted test run must not pile up windows on the user's screen)
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HYPERSNIP_TEST").is_some() {
+        log::info!("the folder would open for {}", path.display());
+        return;
+    }
+    show_in_folder(path);
+}
+
+/// Explorer opens the folder with the file selected.
+pub fn show_in_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    // (the quotes go around the path alone: `arg` puts them around the whole "/select,..." when the name has a space, which every
+    // recording's has, and Explorer then opens Documents; issue 26)
+    if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn() {
+        log::warn!("the folder of {} could not be opened: {e}", path.display());
+    }
 }
 
 /// `Pictures\Screenshots` of the user (the folder Windows' own snips go to). Only the path; it is made by [`save_png`]. Asks the shell
@@ -185,6 +239,17 @@ mod tests {
         let b = save_file(&s.0, b"b", "Screen snip", "jpg", &T).unwrap();
         assert_eq!(b.file_name().unwrap().to_string_lossy(), "Screen snip 2026-11-13 021530 (2).jpg");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_folder_opens_only_for_a_saved_file_and_with_the_setting_on() {
+        let (off, on) = (Settings::default(), Settings { open_after_save: true, ..Settings::default() });
+        let path = PathBuf::from(r"D:\web\Snip.png");
+        let (saved, failed) = (Ok(path.clone()), Err(SaveError::Failed("the disk is full".into())));
+        assert_eq!(to_open(&on, Some(&saved)), Some(path.as_path()));
+        assert_eq!(to_open(&off, Some(&saved)), None);
+        assert_eq!(to_open(&on, None), None, "only copied, or the dialog was cancelled");
+        assert_eq!(to_open(&on, Some(&failed)), None);
     }
 
     #[test]

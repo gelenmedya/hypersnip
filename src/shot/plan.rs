@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::rect::Rect;
 use crate::snip::clip::Written;
 use crate::snip::geom::Monitor;
+use crate::snip::save::SaveError;
 
 /// The toolbar's height, logical px. Its width is [`toolbar_width`]: what its parts take, with no room left over.
 pub const TOOLBAR_H: f32 = 52.0;
@@ -18,19 +19,27 @@ pub const TOOLBAR_H: f32 = 52.0;
 /// label and its own border of 1 on each side (left out, the bar came out 6 px narrow and the close button was cut at the edge).
 pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 7.0 + 9.0 + 4.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
 
-/// The toolbar's width for labels that are `labels` logical px wide together (measured in the toolbar's font).
-pub fn toolbar_width(labels: f32) -> f32 {
-    TOOLBAR_FIXED + labels.max(0.0).ceil() + 2.0
+/// The project button, logical px: one width whatever the name, so that the toolbar keeps its size when the project changes.
+pub const PROJECT_BUTTON_W: f32 = 164.0;
+/// What the toolbar has to the right of the project button: 7 at the end, the close, settings, tools and GIF buttons, the length, the
+/// line, and a gap before each of them.
+const AFTER_PROJECT_BUTTON: f32 = 7.0 + 4.0 * 36.0 + 52.0 + 9.0 + 6.0 * 6.0;
+
+/// The toolbar's width for labels that are `labels` logical px wide together (measured in the toolbar's font). `projects`: with the
+/// project button and the line after it.
+pub fn toolbar_width(labels: f32, projects: bool) -> f32 {
+    TOOLBAR_FIXED + labels.max(0.0).ceil() + 2.0 + if projects { PROJECT_BUTTON_W + 9.0 + 2.0 * 6.0 } else { 0.0 }
 }
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
-/// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
-/// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 13 tools, 553 with the censor's choices.)
+/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is set by its widest row, the first with the
+/// censor's choices or the area's buttons: 8 on each side; 18 tools of 32 with 2 between (610); a line of 9 and three buttons of 32
+/// with 2 before each (113; the button of the line options takes less, 69). 739 in all, 758 leaves 19 to spare. (The second row is narrower, 688 with a picked colour: ten swatches of
+/// 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo, copy, save, save as, pin, OCR and close (8 of 32,
+/// 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the groups.)
 /// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 690.0;
+pub const ANNOT_BAR_W: f32 = 770.0;
 pub const ANNOT_BAR_H: f32 = 88.0;
 pub const ANNOT_BAR_GAP: f32 = 12.0;
 
@@ -42,7 +51,7 @@ pub const NOTICE_BOTTOM: f32 = 96.0;
 /// How long the notice stays when nobody points at it.
 pub const NOTICE_MS: u64 = 6_000;
 
-fn scale_of(m: &Monitor) -> f32 {
+pub fn scale_of(m: &Monitor) -> f32 {
     if m.scale.is_finite() && m.scale > 0.0 { m.scale } else { 1.0 }
 }
 
@@ -53,10 +62,49 @@ fn centred(across: &Rect, y: i32, w: f32, h: f32, scale: f32) -> Rect {
     Rect::new(left, y, left + dw, y + dh)
 }
 
+/// Where a loupe of `side` goes in a window of `window` size: `away` below and right of the pointer `at`, else the next corner that
+/// has room and does not meet `avoid` (left, top, right, bottom). All in the window's logical px.
+pub fn beside(at: (f32, f32), side: f32, away: f32, window: (f32, f32), avoid: (f32, f32, f32, f32)) -> (f32, f32) {
+    let (right, left, below, above) = (at.0 + away, at.0 - away - side, at.1 + away, at.1 - away - side);
+    let free = |&(l, t): &(f32, f32)| {
+        let clear = l + side <= avoid.0 || l >= avoid.2 || t + side <= avoid.1 || t >= avoid.3;
+        l >= 0.0 && t >= 0.0 && l + side <= window.0 && t + side <= window.1 && clear
+    };
+    [(right, below), (right, above), (left, below), (left, above)].into_iter().find(free).unwrap_or_else(|| {
+        // no corner (the pointer is above a bar at the top of the window): past the bar, and never out of the window
+        let l = if right + side <= window.0 { right } else { left };
+        let t = if avoid.3 + away + side <= window.1 { avoid.3 + away } else { avoid.1 - away - side };
+        (l.clamp(0.0, (window.0 - side).max(0.0)), t.clamp(0.0, (window.1 - side).max(0.0)))
+    })
+}
+
 /// The toolbar, `width` logical px wide: centred at the top of the monitor.
 pub fn toolbar_rect(m: &Monitor, width: f32) -> Rect {
     let s = scale_of(m);
     centred(&m.rect, m.rect.top + (TOOLBAR_TOP * s).round() as i32, width, TOOLBAR_H, s)
+}
+
+/// The list of projects, logical px: two lines for each, and "No project" with a rule under it in front. Beyond the greatest height it
+/// scrolls.
+pub const PROJECTS_W: f32 = 440.0;
+pub const PROJECT_ROW_H: f32 = 50.0;
+pub const PROJECTS_PAD: f32 = 5.0;
+pub const PROJECTS_RULE_H: f32 = 9.0;
+const PROJECTS_MAX_H: f32 = 424.0;
+const PROJECTS_GAP: f32 = 8.0;
+
+/// The list of `count` projects: under the toolbar `bar`, its left edge at the project button's. Always whole on the monitor.
+pub fn projects_rect(bar: &Rect, m: &Monitor, count: usize) -> Rect {
+    let s = scale_of(m);
+    let dev = |logical: f32| (logical * s).round() as i32;
+    let gap = dev(PROJECTS_GAP);
+    let top = bar.bottom + gap;
+    let all = 2.0 * PROJECTS_PAD + PROJECTS_RULE_H + PROJECT_ROW_H * (count as f32 + 1.0);
+    let h = dev(all.min(PROJECTS_MAX_H)).min(m.rect.bottom - gap - top).max(0);
+    let w = dev(PROJECTS_W).min(m.rect.width() - 2 * gap).max(0);
+    let button = bar.right - dev(AFTER_PROJECT_BUTTON + PROJECT_BUTTON_W);
+    let left = button.min(m.rect.right - gap - w).max(m.rect.left + gap);
+    Rect::new(left, top, left + w, top + h)
 }
 
 /// The notice: centred above the bottom of the monitor's work area. A work area that is missing or empty falls back to the monitor.
@@ -87,6 +135,120 @@ pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
         (sel.bottom - gap - h).clamp(m.rect.top, (m.rect.bottom - h).max(m.rect.top))
     };
     Rect::new(left, top, left + w, top + h)
+}
+
+/// The style strip's height and its gap to the text, logical px.
+pub const STRIP_H: f32 = 32.0;
+const STRIP_GAP: f32 = 6.0;
+
+/// The style strip (`width` logical px) beside the text at `text`: above it; below when there is no room above (the monitor's edge or
+/// the annotation bar `bar`); over it when there is room on neither side. Always whole on the monitor and never under the bar.
+pub fn strip_rect(text: &Rect, m: &Monitor, bar: &Rect, width: f32) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((width * s).round() as i32, (STRIP_H * s).round() as i32, (STRIP_GAP * s).round() as i32);
+    let left = text.left.min(m.rect.right - w).max(m.rect.left);
+    let at = |top: i32| Rect::new(left, top, left + w, top + h);
+    let under_bar = |r: &Rect| r.left < bar.right && bar.left < r.right && r.top < bar.bottom && bar.top < r.bottom;
+    let free = |r: &Rect| r.top >= m.rect.top && r.bottom <= m.rect.bottom && !under_bar(r);
+    if let Some(r) = [at(text.top - gap - h), at(text.bottom + gap)].into_iter().find(free) {
+        return r;
+    }
+    let over = at(text.top.min(m.rect.bottom - h).max(m.rect.top));
+    if !under_bar(&over) {
+        return over;
+    }
+    if bar.top - h >= m.rect.top { at(bar.top - h) } else { at(bar.bottom) }
+}
+
+/// The strip at a line's text, logical px: seven buttons with pictures of 30, the font button of 52, three rules of 9, 2 between
+/// them and 3 around.
+pub const TEXT_STRIP_W: f32 = 7.0 * 30.0 + 52.0 + 3.0 * 9.0 + 10.0 * 2.0 + 6.0;
+/// The strip at a piece: four borders, the shadow, two steps of the opacity around its number of 46, "Crop" and "Keep in buffer",
+/// buttons of 28, three rules of 9, 2 between them and 3 around.
+pub const PIECE_STRIP_W: f32 = 9.0 * 28.0 + 46.0 + 3.0 * 9.0 + 12.0 * 2.0 + 6.0;
+/// The buffer's panel: the line of words, then two rows of five thumbnails of 104 x 74 with 8 between them and 10 around.
+pub const BUFFER_PANEL_W: f32 = 10.0 + 5.0 * 104.0 + 4.0 * 8.0 + 10.0;
+pub const BUFFER_PANEL_H: f32 = 10.0 + 20.0 + 8.0 + 2.0 * 74.0 + 8.0 + 10.0;
+/// A thumbnail's box within its button.
+pub const THUMB_W: f32 = 94.0;
+pub const THUMB_H: f32 = 64.0;
+/// Its card of font and size: the word of 64, four buttons of 44 with 2 between them; two rows as the options' are.
+pub const TEXT_CARD_W: f32 = 10.0 + 64.0 + 182.0 + 10.0;
+pub const TEXT_CARD_H: f32 = 10.0 + 2.0 * 34.0 + 6.0 + 10.0;
+
+/// The card of `size` (logical px) that belongs to the strip at `strip`, its right edge at the strip's: below it, else above it.
+/// Whole on the monitor, and not under the annotation bar `bar` where there is a way.
+pub fn card_rect(strip: &Rect, m: &Monitor, bar: &Rect, size: (f32, f32)) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((size.0 * s).round() as i32, (size.1 * s).round() as i32, (STRIP_GAP * s).round() as i32);
+    let at = |left: i32, top: i32| {
+        let left = left.min(m.rect.right - w).max(m.rect.left);
+        let top = top.min(m.rect.bottom - h).max(m.rect.top);
+        Rect::new(left, top, left + w, top + h)
+    };
+    let left = strip.right - w;
+    let places = [at(left, strip.bottom + gap), at(left, strip.top - gap - h), at(left, bar.top - gap - h), at(left, bar.bottom + gap), at(strip.left - gap - w, strip.top), at(strip.right + gap, strip.top)];
+    places.into_iter().find(|r| r.intersect(bar).is_empty() && r.intersect(strip).is_empty()).unwrap_or(places[0])
+}
+
+/// The panel of the line options, logical px: three rows of buttons of 44 x 34 with 6 between the rows and 10 around them; 64 for the
+/// words in front, then eight ends with 2 between them (366), or the first row's two groups of three buttons (136 each) with 94 for
+/// the word between them.
+pub const LINE_PANEL_W: f32 = 10.0 + 64.0 + 136.0 + 94.0 + 136.0 + 10.0;
+pub const LINE_PANEL_H: f32 = 10.0 + 3.0 * 34.0 + 2.0 * 6.0 + 10.0;
+const LINE_PANEL_GAP: f32 = 8.0;
+
+/// The panel of the rectangle options, made as the line options' is: the widest row has two groups of four buttons of 44 with 2
+/// between them (182 each), 64 for the word in front and 94 for the one between; seven rows.
+pub const BOX_PANEL_W: f32 = 10.0 + 64.0 + 182.0 + 94.0 + 182.0 + 10.0;
+pub const BOX_PANEL_H: f32 = 10.0 + 7.0 * 34.0 + 6.0 * 6.0 + 10.0;
+
+/// A panel of options of `size` (logical px) beside the annotation bar `bar`, its right edge at the bar's: below it, above it, else
+/// left or right of it. Always whole on the monitor.
+pub fn panel_rect(bar: &Rect, m: &Monitor, size: (f32, f32)) -> Rect {
+    let s = scale_of(m);
+    let (w, h, gap) = ((size.0 * s).round() as i32, (size.1 * s).round() as i32, (LINE_PANEL_GAP * s).round() as i32);
+    let at = |left: i32, top: i32| {
+        let left = left.min(m.rect.right - w).max(m.rect.left);
+        let top = top.min(m.rect.bottom - h).max(m.rect.top);
+        Rect::new(left, top, left + w, top + h)
+    };
+    let places = [at(bar.right - w, bar.bottom + gap), at(bar.right - w, bar.top - gap - h), at(bar.left - gap - w, bar.top), at(bar.right + gap, bar.top)];
+    places.into_iter().find(|r| r.intersect(bar).is_empty()).unwrap_or(places[0])
+}
+
+/// The picker of shapes, logical px: the headings at the left, then rows of [`PICKER_ACROSS`] buttons; two rows under each of the
+/// first three headings and one under the last, with a gap between the headings.
+pub const PICKER_ACROSS: usize = 17;
+pub const PICKER_PAD: f32 = 8.0;
+pub const PICKER_HEADING: f32 = 76.0;
+pub const PICKER_GROUP_GAP: f32 = 8.0;
+const PICKER_ROWS: f32 = 7.0;
+/// Its buttons, and how small they become on a small monitor.
+pub const PICKER_BUTTON: u32 = 32;
+const PICKER_BUTTON_LEAST: u32 = 24;
+
+/// The picker's size with buttons of `b`.
+pub fn picker_size(b: f32) -> (f32, f32) {
+    (2.0 * PICKER_PAD + PICKER_HEADING + PICKER_ACROSS as f32 * b, 2.0 * PICKER_PAD + PICKER_ROWS * b + 3.0 * PICKER_GROUP_GAP)
+}
+
+/// The picker beside the bar, and how large its buttons are: as large as keeps it whole on the monitor and clear of the bar; where
+/// none does, as large as still fits the monitor.
+pub fn picker_rect(bar: &Rect, m: &Monitor) -> (Rect, f32) {
+    let s = scale_of(m);
+    let at = |b: u32| (panel_rect(bar, m, picker_size(b as f32)), b as f32);
+    let fits = |b: u32| {
+        let (w, h) = picker_size(b as f32);
+        (w * s).round() as i32 <= m.rect.width() && (h * s).round() as i32 <= m.rect.height()
+    };
+    let sizes = || (PICKER_BUTTON_LEAST..=PICKER_BUTTON).rev();
+    sizes()
+        .filter(|&b| fits(b))
+        .map(at)
+        .find(|(r, _)| r.intersect(bar).is_empty())
+        .or_else(|| sizes().find(|&b| fits(b)).map(at))
+        .unwrap_or_else(|| at(PICKER_BUTTON_LEAST))
 }
 
 /// The GIF recording's panel (logical px) and its place: beside the region like the annotation bar (below it, above it, else inside its
@@ -178,7 +340,7 @@ pub struct Outcome {
     pub size: Option<(u32, u32)>,
     pub copied: Result<Written, String>,
     /// The file the snip was saved to without asking (the setting), or why it was not.
-    pub saved: Option<Result<PathBuf, String>>,
+    pub saved: Option<Result<PathBuf, SaveError>>,
     /// The PNG is kept so that `Save` writes the same bytes without making them again.
     pub has_png: bool,
 }
@@ -380,11 +542,38 @@ mod tests {
     }
 
     #[test]
+    fn the_project_button_adds_its_own_width_and_nothing_else() {
+        assert_eq!(toolbar_width(130.0, true) - toolbar_width(130.0, false), 185.0);
+    }
+
+    #[test]
+    fn the_list_of_projects_stands_under_the_toolbar_whole_on_the_monitor() {
+        let list = |m: &Monitor, n: usize| {
+            let bar = toolbar_rect(m, toolbar_width(130.0, true));
+            let r = projects_rect(&bar, m, n);
+            assert!(r.top > bar.bottom && r.left >= m.rect.left && r.right <= m.rect.right && r.bottom <= m.rect.bottom, "{r:?} on {m:?}");
+            r
+        };
+        let m = mon(0, 0, 1920, 1080, 1.0);
+        let r = list(&m, 2);
+        assert_eq!((r.width(), r.height(), r.top), (440, 169, 80));
+        let bar = toolbar_rect(&m, toolbar_width(130.0, true));
+        assert_eq!(bar.right - r.left, 248 + 164, "at the button's left edge");
+        assert_eq!(list(&m, 40).height(), 424, "the rest is scrolled to");
+        // left of and above the primary monitor, at 150 %
+        let r = list(&mon(-2560, -1440, 0, 0, 1.5), 40);
+        assert_eq!((r.width(), r.height(), r.top), (660, 636, -1440 + 120));
+        // small: lower, then narrower, than it wants to be
+        assert_eq!(list(&mon(0, 0, 1024, 400, 1.0), 40).height(), 400 - 8 - 80);
+        assert_eq!(list(&mon(0, 0, 400, 600, 1.0), 3).width(), 384);
+    }
+
+    #[test]
     fn the_toolbar_is_as_wide_as_its_parts() {
-        assert_eq!(toolbar_width(0.0), TOOLBAR_FIXED + 2.0);
-        assert_eq!(toolbar_width(130.2), TOOLBAR_FIXED + 131.0 + 2.0, "a part pixel is a whole one");
+        assert_eq!(toolbar_width(0.0, false), TOOLBAR_FIXED + 2.0);
+        assert_eq!(toolbar_width(130.2, false), TOOLBAR_FIXED + 131.0 + 2.0, "a part pixel is a whole one");
         // longer labels (another language) widen it by just as much
-        assert_eq!(toolbar_width(200.0) - toolbar_width(130.0), 70.0);
+        assert_eq!(toolbar_width(200.0, false) - toolbar_width(130.0, false), 70.0);
     }
 
     #[test]
@@ -449,7 +638,7 @@ mod tests {
         Outcome {
             size: size.then_some((10, 10)),
             copied: if copied { Ok(Written::All) } else { Err("busy".into()) },
-            saved: saved.map(|ok| if ok { Ok(PathBuf::from("x.png")) } else { Err("disk full".into()) }),
+            saved: saved.map(|ok| if ok { Ok(PathBuf::from("x.png")) } else { Err(SaveError::Failed("disk full".into())) }),
             has_png: png,
         }
     }
@@ -588,4 +777,121 @@ mod tests {
         assert_eq!(r.top, 300 + 18);
         assert!(r.left >= -2880 && r.right <= 0);
     }
+
+    #[test]
+    fn the_line_options_stand_whole_beside_the_bar_wherever_it_is() {
+        let m = Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 };
+        let (w, h) = (LINE_PANEL_W as i32, LINE_PANEL_H as i32);
+        let place = |sel: Rect, m: &Monitor| {
+            let bar = annot_bar_rect(&sel, m);
+            let r = panel_rect(&bar, m, (LINE_PANEL_W, LINE_PANEL_H));
+            assert!(r.intersect(&bar).is_empty() && r.intersect(&m.rect) == r, "{r:?} beside {bar:?}");
+            (bar, r)
+        };
+        let (bar, r) = place(Rect::new(800, 200, 1000, 400), &m);
+        assert_eq!((r.right, r.top, r.width(), r.height()), (bar.right, bar.bottom + 8, w, h), "the bar is below the snip");
+        let (bar, r) = place(Rect::new(800, 600, 1000, 1070), &m);
+        assert_eq!(r.top, bar.bottom + 8, "the bar is above the snip");
+        let (bar, r) = place(Rect::new(0, 0, 1920, 1080), &m);
+        assert_eq!(r.bottom, bar.top - 8, "the bar is inside the snip");
+        place(Rect::new(0, 900, 60, 940), &m);
+        place(Rect::new(1860, 20, 1920, 60), &m);
+        let m2 = Monitor { rect: Rect::new(-2880, 0, 0, 1620), scale: 1.5 };
+        let (_, r) = place(Rect::new(-2000, 100, -1800, 300), &m2);
+        assert_eq!(r.width(), (LINE_PANEL_W * 1.5) as i32);
+        place(Rect::new(-2880, 0, 0, 1620), &m2);
+        // a monitor with no room above or below: beside it
+        place(Rect::new(0, 0, 1920, 200), &Monitor { rect: Rect::new(0, 0, 1920, 200), scale: 1.0 });
+    }
+
+    #[test]
+    fn the_rectangle_options_stand_whole_beside_the_bar_too() {
+        for m in [Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 }, Monitor { rect: Rect::new(-2880, 0, 0, 1620), scale: 1.5 }] {
+            let r = m.rect;
+            for sel in [Rect::new(r.left + 800, 200, r.left + 1000, 400), Rect::new(r.left + 800, 600, r.left + 1000, r.bottom - 10), r, Rect::new(r.left, r.bottom - 80, r.left + 60, r.bottom - 40)] {
+                let bar = annot_bar_rect(&sel, &m);
+                let panel = panel_rect(&bar, &m, (BOX_PANEL_W, BOX_PANEL_H));
+                assert!(panel.intersect(&bar).is_empty() && panel.intersect(&m.rect) == panel, "{panel:?} beside {bar:?}");
+                assert_eq!((panel.width(), panel.height()), ((BOX_PANEL_W * m.scale).round() as i32, (BOX_PANEL_H * m.scale).round() as i32));
+            }
+        }
+    }
+
+    #[test]
+    fn the_picker_stands_whole_and_clear_of_the_bar() {
+        // 1280 x 720, 1920 x 1080 at 200 % (960 x 540 logical) and 4K at 150 %
+        for (w, h, scale) in [(1280, 720, 1.0), (1920, 1080, 2.0), (3840, 2160, 1.5)] {
+            let m = Monitor { rect: Rect::new(0, 0, w, h), scale };
+            let bar_h = (ANNOT_BAR_H * scale).round() as i32;
+            // a bar at the top, in the middle and at the bottom of the monitor
+            for top in [0, (h - bar_h) / 2, h - bar_h] {
+                let width = ((ANNOT_BAR_W * scale).round() as i32).min(w);
+                let bar = Rect::new((w - width) / 2, top, (w + width) / 2, top + bar_h);
+                let (r, b) = picker_rect(&bar, &m);
+                assert_eq!(r.intersect(&m.rect), r, "{w}x{h} at {scale}, bar at {top}: whole");
+                assert!((24.0..=32.0).contains(&b));
+                assert!(r.intersect(&bar).is_empty(), "{w}x{h} at {scale}, bar at {top}: {r:?} over {bar:?}");
+                // (on the small screen with the bar in the middle, only smaller buttons fit beside it)
+                let shrinks = scale == 2.0 && top == (h - bar_h) / 2;
+                assert_eq!(b < 32.0, shrinks, "{w}x{h} at {scale}, bar at {top}: {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loupe_takes_the_first_corner_with_room_that_the_bar_does_not_cover() {
+        let window = (1000.0, 800.0);
+        let none = (0.0, 0.0, 0.0, 0.0);
+        assert_eq!(beside((100.0, 100.0), 200.0, 20.0, window, none), (120.0, 120.0));
+        assert_eq!(beside((100.0, 700.0), 200.0, 20.0, window, none), (120.0, 480.0), "no room below");
+        assert_eq!(beside((900.0, 100.0), 200.0, 20.0, window, none), (680.0, 120.0), "no room to the right");
+        // above a bar at the top, where no corner is free: under the bar, on the screen
+        let bar = (300.0, 20.0, 700.0, 70.0);
+        assert_eq!(beside((400.0, 5.0), 200.0, 20.0, window, bar), (420.0, 90.0));
+        assert_eq!(beside((995.0, 5.0), 200.0, 20.0, window, bar), (775.0, 25.0), "right of the bar: left of the pointer");
+        assert_eq!(beside((310.0, 300.0), 200.0, 20.0, window, (300.0, 320.0, 700.0, 370.0)), (330.0, 80.0), "the bar is below: above it");
+    }
+    #[test]
+    fn the_text_strip_and_its_card_are_whole_on_the_monitor_and_clear_of_the_bar_and_each_other() {
+        // 100 % and 1920 x 1080 at 200 %
+        for m in [mon(0, 0, 1920, 1080, 1.0), mon(0, 0, 1920, 1080, 2.0), mon(-1920, 0, 0, 1080, 1.0)] {
+            let s = m.scale;
+            let r = m.rect;
+            let bar = annot_bar_rect(&Rect::new(r.left + 100, 100, r.right - 100, 700), &m);
+            let half = (TEXT_STRIP_W * s / 2.0) as i32;
+            let spots = [(r.left, 0), (r.right - 1, 0), (r.left, 1079), (r.right - 1, 1079), (r.left + 960, 0), (r.left + 960, 1079), (r.left + 960, 500), ((bar.left + bar.right) / 2, bar.top - 40), ((bar.left + bar.right) / 2, bar.bottom + 4)];
+            for (x, y) in spots {
+                let text = Rect::new(x - half, y - 20, x + half, y + 20);
+                let strip = strip_rect(&text, &m, &bar, TEXT_STRIP_W);
+                let card = card_rect(&strip, &m, &bar, (TEXT_CARD_W, TEXT_CARD_H));
+                for (what, p) in [("strip", strip), ("card", card)] {
+                    assert!(p.left >= r.left && p.right <= r.right && p.top >= r.top && p.bottom <= r.bottom, "{what} at {x},{y} scale {s}: {p:?}");
+                    assert!(p.intersect(&bar).is_empty(), "{what} under the bar at {x},{y} scale {s}: {p:?}");
+                }
+                assert!(strip.intersect(&card).is_empty(), "at {x},{y} scale {s}: {strip:?} {card:?}");
+                // (there is room above or below a line this low, so the strip does not cover it)
+                assert!(strip.intersect(&text).is_empty() || !bar.intersect(&text).is_empty(), "at {x},{y} scale {s}: {strip:?}");
+            }
+        }
+        // at the top edge the strip stands below
+        let m = mon(0, 0, 1920, 1080, 1.0);
+        assert!(strip_rect(&Rect::new(500, 5, 800, 40), &m, &Rect::new(0, 900, 10, 910), TEXT_STRIP_W).top >= 40);
+    }
+
+    #[test]
+    fn the_style_strip_goes_above_below_or_over_the_text_and_stays_on_the_monitor() {
+        let m = Monitor { rect: Rect::new(0, 0, 1920, 1080), scale: 1.0 };
+        let away = Rect::new(0, 900, 10, 910);
+        let strip = |text: Rect, bar: Rect| strip_rect(&text, &m, &bar, 266.0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), away), Rect::new(500, 262, 766, 294), "above");
+        assert_eq!(strip(Rect::new(500, 10, 700, 40), away).top, 46, "below at the top edge");
+        assert_eq!(strip(Rect::new(1900, 300, 1915, 330), away).right, 1920);
+        assert_eq!(strip(Rect::new(-40, 300, 60, 330), away).left, 0);
+        assert_eq!(strip(Rect::new(500, 300, 700, 330), Rect::new(400, 200, 1100, 290)).top, 336, "the bar is above");
+        let full = Rect::new(500, 5, 700, 1075);
+        assert_eq!(strip(full, away).top, 5, "no room on either side");
+        let r = strip(full, Rect::new(400, 0, 1100, 88));
+        assert!(r.top >= 88 && r.bottom <= 1080, "{r:?}");
+    }
+
 }

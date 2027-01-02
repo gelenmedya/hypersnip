@@ -8,15 +8,19 @@
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::glass::{Glass, Poll};
 use crate::hotkey::{self, Hotkey};
 use crate::look::{self, Look};
-use crate::settings::{self, AfterSnip, Format, Settings};
+use crate::settings::{self, AfterSnip, Format, Project, Settings};
+use crate::snip::pattern;
 use crate::text;
 use crate::win::{autostart, hotkey_host};
 
@@ -62,8 +66,38 @@ pub fn open(cx: &mut App) {
     }
 }
 
+/// A project's row: the field of its name.
+struct ProjectRow {
+    /// The name as it is stored.
+    name: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// What the folder dialog is open for.
+enum Pick {
+    /// A new project of this name.
+    New(String),
+    /// Another folder for this one.
+    For(Project),
+}
+
 pub struct SettingsView {
+    projects: Vec<ProjectRow>,
+    /// The projects as the folders were last asked about, and those of them whose folder is missing.
+    checked: Vec<Project>,
+    missing: Vec<Project>,
+    new_project: Entity<InputState>,
+    /// What came of the last thing done to the projects, under them (`true`: a name that was not accepted).
+    project_note: Option<(bool, String)>,
+    /// The folder dialog is open: there is one at a time.
+    picking: bool,
     folder: Entity<InputState>,
+    pattern: Entity<InputState>,
+    /// The running number the next snip gets, for the preview (read off the interface thread).
+    number: u32,
+    /// `Pictures\Screenshots`, for the preview of an empty save folder (the shell is asked off the interface thread).
+    pictures: Option<std::path::PathBuf>,
     /// The hotkey field is waiting for the shortcut.
     capturing: bool,
     focus: FocusHandle,
@@ -87,12 +121,42 @@ impl SettingsView {
         let current = cx.global::<Settings>().clone();
         let folder = cx.new(|cx| InputState::new(window, cx).placeholder(r"Pictures\Screenshots"));
         folder.update(cx, |s, cx| s.set_value(current.save_dir.clone(), window, cx));
+        let pattern = cx.new(|cx| InputState::new(window, cx).placeholder(settings::DEFAULT_SUB_FOLDER));
+        pattern.update(cx, |s, cx| s.set_value(current.sub_folder.clone(), window, cx));
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&pattern, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = input.read(cx).value().trim().to_string();
+                this.change(cx, |s| s.sub_folder = value);
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            let read = || (pattern::peek_number(), crate::snip::save::screenshots_dir());
+            if let Some((n, pictures)) = crate::blocking::run("hypersnip-preview-read", read).await {
+                let _ = this.update(cx, |t, cx| {
+                    t.number = n;
+                    t.pictures = pictures;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         subs.push(cx.subscribe_in(&folder, window, |this, input, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let value = input.read(cx).value().trim().to_string();
                 this.change(cx, |s| s.save_dir = value);
             }
+        }));
+        let new_project = cx.new(|cx| InputState::new(window, cx).placeholder(text::new_project()));
+        subs.push(cx.subscribe_in(&new_project, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_project(cx);
+            }
+        }));
+        // (the toolbar and a reload of the file change the projects too)
+        subs.push(cx.observe_global_in::<Settings>(window, |this, window, cx| {
+            this.sync_projects(window, cx);
+            cx.notify();
         }));
         // rustyfiles' look changed, or Windows' dark mode: the window follows
         subs.push(cx.observe_global_in::<look::Current>(window, |this, window, cx| {
@@ -121,8 +185,9 @@ impl SettingsView {
             }
         })
         .detach();
-        let mut view = SettingsView { folder, capturing: false, focus: cx.focus_handle(), save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
+        let mut view = SettingsView { projects: Vec::new(), checked: Vec::new(), missing: Vec::new(), new_project, project_note: None, picking: false, folder, pattern, number: 1, pictures: None, capturing: false, focus: cx.focus_handle(), save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
         view.start_glass(hwnd, look.glass, look.palette.dark, window, cx);
+        view.sync_projects(window, cx);
         view
     }
 
@@ -221,6 +286,259 @@ impl SettingsView {
         .detach();
     }
 
+    /// The sub folder field with its insert menu and, under them, the folder the next snip goes to.
+    fn pattern_field(&self, s: &Settings, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = crate::snip::save::local_time();
+        let sub = pattern::expand(s.sub_pattern(), &now, &pattern::vars(&now, self.number));
+        // the whole path, as it will be written: a relative save folder shows where it really leads
+        let chosen = s.project().map_or(&s.save_dir, |p| &p.folder);
+        let base = if chosen.is_empty() { self.pictures.clone() } else { std::path::absolute(chosen).ok() };
+        let next = base.map_or_else(|| sub.clone(), |b| b.join(&sub));
+        let view = cx.entity().downgrade();
+        let insert = Button::new("sub-folder-insert").label(text::insert()).dropdown_menu(move |menu, window, cx| {
+            let groups: [(&str, &[&str]); 4] = [
+                (text::date_and_time(), &pattern::DATE),
+                (text::incremental(), &pattern::NUMBERS),
+                (text::random(), &pattern::RANDOM),
+                (text::computer(), &pattern::COMPUTER),
+            ];
+            groups.into_iter().fold(menu, |menu, (name, tokens)| {
+                let view = view.clone();
+                menu.submenu(name, window, cx, move |menu, _, _| {
+                    tokens.iter().fold(menu, |menu, &token| {
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new(format!("{token} - {}", text::pattern_part(token))).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.insert_part(token, window, cx));
+                        }))
+                    })
+                })
+            })
+        });
+        v_flex()
+            .w(px(240.))
+            .gap(px(4.))
+            .child(h_flex().gap(px(6.)).child(div().flex_1().child(Input::new(&self.pattern))).child(insert))
+            .child(div().text_xs().text_color(look.palette.text_secondary).child(text::example_folder(&next.to_string_lossy())))
+    }
+
+    /// A row for each project, and a look at their folders when one is new. The fields of projects that stay are kept, with what is
+    /// being typed into them.
+    fn sync_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let projects = cx.global::<Settings>().projects.clone();
+        if !projects.iter().map(|p| &p.name).eq(self.projects.iter().map(|r| &r.name)) {
+            let mut old = std::mem::take(&mut self.projects);
+            self.projects = projects
+                .iter()
+                .map(|p| match old.iter().position(|r| r.name == p.name) {
+                    Some(i) => old.swap_remove(i),
+                    None => project_row(&p.name, window, cx),
+                })
+                .collect();
+        }
+        if projects != self.checked {
+            self.checked = projects.clone();
+            self.check_folders(projects, cx);
+        }
+    }
+
+    /// Asks whether the folders are there, each on a thread of its own: a dead network drive holds back only its own mark.
+    fn check_folders(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
+        for project in projects {
+            let asked = project.clone();
+            let answer = crate::blocking::run("hypersnip-folder-check", move || asked.missing());
+            cx.spawn(async move |this, cx| {
+                let Some(missing) = answer.await else { return };
+                let _ = this.update(cx, |t, cx| {
+                    t.missing.retain(|p| *p != project);
+                    if missing {
+                        t.missing.push(project);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The name typed into a project's field is taken over, or the field goes back to the old one and the reason is said.
+    fn rename_project(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.projects.iter().position(|r| r.input == *input) else { return };
+        let own = self.projects[row].name.clone();
+        let typed = input.read(cx).value().to_string();
+        if typed == own {
+            return;
+        }
+        let shown = match settings::check_name(&cx.global::<Settings>().projects, &typed, Some(&own)) {
+            Ok(name) => {
+                self.project_note = None;
+                self.projects[row].name = name.clone();
+                let to = name.clone();
+                self.change(cx, move |s| s.rename_project(&own, to));
+                name
+            }
+            Err(e) => {
+                self.project_note = Some((true, text::project_name_error(e, &typed)));
+                own
+            }
+        };
+        input.update(cx, |i, cx| i.set_value(shown, window, cx));
+        cx.notify();
+    }
+
+    fn add_project(&mut self, cx: &mut Context<Self>) {
+        let typed = self.new_project.read(cx).value().to_string();
+        match settings::check_name(&cx.global::<Settings>().projects, &typed, None) {
+            Ok(name) => self.pick_folder(Pick::New(name), cx),
+            Err(e) => self.project_note = Some((true, text::project_name_error(e, &typed))),
+        }
+        cx.notify();
+    }
+
+    fn remove_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.change(cx, |s| s.remove_project(name));
+        self.project_note = Some((false, text::project_removed(name)));
+    }
+
+    /// Opens Windows' folder dialog, and then adds the project or gives it the folder.
+    fn pick_folder(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        self.project_note = None;
+        let start = match &pick {
+            Pick::New(_) => None,
+            Pick::For(p) => Some(std::path::PathBuf::from(&p.folder)),
+        };
+        let chosen = crate::blocking::run("hypersnip-folder-dialog", move || crate::win::dialog::pick_folder(start.as_deref()));
+        let window = cx.windows().into_iter().find(|w| w.downcast::<SettingsView>().is_some());
+        cx.spawn(async move |this, cx| {
+            let folder = chosen.await.flatten();
+            let added = this.update(cx, |t, cx| {
+                t.picking = false;
+                t.folder_picked(pick, folder?.to_string_lossy().into_owned(), cx)
+            });
+            if let (Ok(Some(input)), Some(window)) = (added, window) {
+                let _ = window.update(cx, |_, window, cx| input.update(cx, |i, cx| i.set_value("", window, cx)));
+            }
+        })
+        .detach();
+    }
+
+    /// Gives the field to empty when a project was added.
+    fn folder_picked(&mut self, pick: Pick, folder: String, cx: &mut Context<Self>) -> Option<Entity<InputState>> {
+        cx.notify();
+        match pick {
+            // (the name was free when the dialog opened; the projects may have changed since)
+            Pick::New(name) => match settings::check_name(&cx.global::<Settings>().projects, &name, None) {
+                Ok(name) => {
+                    self.project_note = Some((false, text::project_added(&name)));
+                    self.change(cx, |s| s.projects.push(Project { name, folder }));
+                    Some(self.new_project.clone())
+                }
+                Err(e) => {
+                    self.project_note = Some((true, text::project_name_error(e, &name)));
+                    None
+                }
+            },
+            Pick::For(old) => {
+                let new = Project { folder, ..old };
+                // (the same folder again, made anew meanwhile: it is not looked at as a change)
+                self.missing.retain(|p| *p != new);
+                self.change(cx, |s| {
+                    if let Some(p) = s.projects.iter_mut().find(|p| p.name == new.name) {
+                        *p = new;
+                    }
+                });
+                None
+            }
+        }
+    }
+
+    /// The projects: a row for each, and one to add another.
+    fn projects_section(&self, s: &Settings, look: &Look, cx: &mut Context<Self>) -> Div {
+        let p = &look.palette;
+        let (hover, pressed) = (p.hover, p.pressed);
+        let icon = |id: (&'static str, usize), icon: IconName, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(30.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+                .child(Icon::new(icon).size(px(16.)))
+        };
+        let rows: Vec<Div> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let project = s.projects.iter().find(|p| p.name == row.name)?.clone();
+                let missing = self.missing.contains(&project);
+                let folder = if missing { text::missing(&project.folder) } else { project.folder.clone() };
+                let whole: SharedString = folder.clone().into();
+                let name = project.name.clone();
+                Some(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(div().w(px(150.)).flex_shrink_0().child(Input::new(&row.input)))
+                        .child(
+                            div()
+                                .id(("project-folder", i))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(if missing { p.danger } else { p.text_secondary })
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(w, cx))
+                                .child(folder),
+                        )
+                        .child(icon(("project-pick", i), IconName::FolderOpen, text::choose_folder()).on_click(cx.listener(move |this, _, _, cx| this.pick_folder(Pick::For(project.clone()), cx))))
+                        .child(icon(("project-remove", i), IconName::Trash, text::remove_project()).on_click(cx.listener(move |this, _, _, cx| this.remove_project(&name, cx)))),
+                )
+            })
+            .collect();
+        let any = !rows.is_empty();
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(p.hover)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(text::projects()))
+                    .child(div().text_size(px(12.)).text_color(p.text_secondary).child(text::projects_hint())),
+            )
+            .children(rows)
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .when(any, |d| d.pt(px(10.)).border_t_1().border_color(p.divider))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.new_project)))
+                    .child(chip("project-add", text::add_project(), false, look).flex_shrink_0().on_click(cx.listener(|this, _, _, cx| this.add_project(cx)))),
+            )
+            .children(self.project_note.as_ref().map(|(bad, note)| div().text_size(px(12.)).text_color(if *bad { p.danger } else { p.text_secondary }).child(note.clone())))
+    }
+
+    /// Puts a part of the pattern where the field's cursor is.
+    fn insert_part(&mut self, token: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.pattern.update(cx, |input, cx| {
+            input.insert(token, window, cx);
+            input.value().trim().to_string()
+        });
+        self.change(cx, |s| s.sub_folder = value);
+    }
+
     fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
         let exe = std::env::current_exe().unwrap_or_default();
         cx.spawn(async move |this, cx| {
@@ -292,6 +610,18 @@ impl SettingsView {
         }
         self.apply_captured(Hotkey { mods, vk }, cx);
     }
+}
+
+fn project_row(name: &str, window: &mut Window, cx: &mut Context<SettingsView>) -> ProjectRow {
+    let input = cx.new(|cx| InputState::new(window, cx));
+    input.update(cx, |s, cx| s.set_value(name.to_string(), window, cx));
+    // (when the typing is over, not at each key: half a name could be another project's)
+    let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| {
+        if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+            this.rename_project(input, window, cx);
+        }
+    });
+    ProjectRow { name: name.to_string(), input, _sub: sub }
 }
 
 /// A switch, 40 by 22.
@@ -451,6 +781,14 @@ impl Render for SettingsView {
                     .gap(px(10.))
                     .bg(p.content_bg)
                     .child(row(text::save_folder(), Some(text::save_folder_hint()), &look, div().w(px(240.)).child(Input::new(&self.folder))))
+                    .child(self.projects_section(&s, &look, cx))
+                    .child(row(
+                        text::sub_folders(),
+                        Some(text::sub_folders_hint()),
+                        &look,
+                        switch("sub_folder_on", s.sub_folder_on, &look, cx, |this, cx| this.change(cx, |s| s.sub_folder_on = !s.sub_folder_on)),
+                    ))
+                    .when(s.sub_folder_on, |d| d.child(row(text::sub_folder_pattern(), None, &look, self.pattern_field(&s, &look, cx))))
                     .child(row(
                         text::autosave(),
                         Some(text::autosave_hint()),
@@ -458,10 +796,22 @@ impl Render for SettingsView {
                         switch("autosave", s.autosave, &look, cx, |this, cx| this.change(cx, |s| s.autosave = !s.autosave)),
                     ))
                     .child(row(
+                        text::open_after_save(),
+                        Some(text::open_after_save_hint()),
+                        &look,
+                        switch("open_after_save", s.open_after_save, &look, cx, |this, cx| this.change(cx, |s| s.open_after_save = !s.open_after_save)),
+                    ))
+                    .child(row(
                         text::instant(),
                         Some(text::instant_hint()),
                         &look,
                         switch("instant", s.instant, &look, cx, |this, cx| this.change(cx, |s| s.instant = !s.instant)),
+                    ))
+                    .child(row(
+                        text::snip_loupe(),
+                        Some(text::snip_loupe_hint()),
+                        &look,
+                        switch("snip_loupe", s.snip_loupe, &look, cx, |this, cx| this.change(cx, |s| s.snip_loupe = !s.snip_loupe)),
                     ))
                     .child(row(
                         text::sound(),
@@ -489,6 +839,12 @@ impl Render for SettingsView {
                         Some(text::pin_borderless_hint()),
                         &look,
                         switch("pin_borderless", s.pin_borderless, &look, cx, |this, cx| this.change(cx, |s| s.pin_borderless = !s.pin_borderless)),
+                    ))
+                    .child(row(
+                        text::markdown(),
+                        Some(text::markdown_hint()),
+                        &look,
+                        switch("markdown", s.markdown, &look, cx, |this, cx| this.change(cx, |s| s.markdown = !s.markdown)),
                     ))
                     .child(row(
                         text::after_snip(),

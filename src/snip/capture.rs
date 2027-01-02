@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, 
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -181,11 +181,20 @@ pub struct Probe<'a> {
     pub rect: Rect,
     /// One of our desktop cover windows.
     pub is_cover: bool,
+    /// Nothing of it is seen or clicked, see [`see_through`].
+    pub see_through: bool,
+}
+
+/// Whether a window with these extended styles lets the eye and the mouse through: layered, and either click-through or, where
+/// `alpha` is what it was set to, fully transparent. Full-screen helpers of this kind lie over everything else (Windows' handwriting
+/// canvas, graphics drivers' overlays), and picking one would take the whole screen. Pure.
+pub fn see_through(ex_style: u32, alpha: Option<u8>) -> bool {
+    ex_style & WS_EX_LAYERED.0 != 0 && (ex_style & WS_EX_TRANSPARENT.0 != 0 || alpha == Some(0))
 }
 
 /// Whether the window mode may pick the window. Pure.
 pub fn accept(p: &Probe) -> bool {
-    if !p.visible || p.minimized || p.cloaked || p.is_cover {
+    if !p.visible || p.minimized || p.cloaked || p.is_cover || p.see_through {
         return false;
     }
     // the desktop itself (its icons window and the wallpaper host) is not "a window" to snip: the region mode takes it
@@ -198,6 +207,14 @@ pub fn accept(p: &Probe) -> bool {
     }
     // a sliver is a leftover of something else, not a window to pick
     p.rect.width() >= 8 && p.rect.height() >= 8
+}
+
+/// The opacity a layered window was given, `None` when it was given none (or draws its own per pixel).
+fn layered_alpha(hwnd: HWND) -> Option<u8> {
+    let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    // SAFETY: both out pointers are to locals; the call only reads the window
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.ok()?;
+    flags.contains(LWA_ALPHA).then_some(alpha)
 }
 
 fn visible_bounds(hwnd: HWND) -> Option<Rect> {
@@ -233,6 +250,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
             class: &class,
             rect,
             is_cover: false,
+            see_through: see_through(ex, layered_alpha(hwnd)),
         };
         if accept(&probe) {
             out.push(Win { hwnd: hwnd.0 as isize, rect });
@@ -255,7 +273,7 @@ mod tests {
     use super::*;
 
     fn probe(class: &str) -> Probe<'_> {
-        Probe { visible: true, minimized: false, cloaked: false, tool_window: false, no_activate: false, has_title: true, class, rect: Rect::new(0, 0, 800, 600), is_cover: false }
+        Probe { visible: true, minimized: false, cloaked: false, tool_window: false, no_activate: false, has_title: true, class, rect: Rect::new(0, 0, 800, 600), is_cover: false, see_through: false }
     }
 
     #[test]
@@ -277,6 +295,23 @@ mod tests {
         let mut p = probe("GPUI");
         p.is_cover = true;
         assert!(!accept(&p));
+    }
+
+    #[test]
+    fn invisible_and_click_through_windows_are_not_picked() {
+        // (Windows' handwriting canvas: titled, over the whole screen, and nothing of it is seen or clicked)
+        let mut p = probe("ShellHandwritingCanvas");
+        (p.tool_window, p.no_activate, p.see_through) = (true, true, true);
+        assert!(!accept(&p));
+    }
+
+    #[test]
+    fn see_through_is_layered_and_either_click_through_or_fully_transparent() {
+        let (layered, through) = (WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0);
+        assert!(see_through(layered | through, None), "the handwriting canvas");
+        assert!(see_through(layered, Some(0)), "an overlay turned fully transparent");
+        assert!(!see_through(layered, Some(255)) && !see_through(layered, None));
+        assert!(!see_through(through, None), "without layering the flag only orders painting");
     }
 
     #[test]

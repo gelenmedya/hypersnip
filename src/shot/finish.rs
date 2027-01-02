@@ -3,7 +3,9 @@
 //! of its own, after the overlay is gone ([`run`]); the steps are in [`process`], over a clipboard trait, so that the tests run them
 //! against a fake clipboard and a folder of their own and the real clipboard is never touched by a test.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
@@ -16,7 +18,7 @@ use crate::snip::clip::{ClipApi, SystemClipboard, Written, copy_file, write};
 use crate::snip::encode::{Formats, file_bytes};
 use crate::snip::frame::{Part, crop_parts};
 use crate::snip::kept;
-use crate::snip::save::{LocalTime, file_name, save_file};
+use crate::snip::save::{LocalTime, SaveError, file_name, save_file};
 use crate::snip::tone::Linear;
 
 /// One captured monitor as the overlay holds it: its place on the virtual screen and the picture, which the overlay draws and the cut
@@ -94,13 +96,13 @@ impl Made {
 /// The steps without annotations (what the tests of the cut, the formats and the file run).
 #[cfg(test)]
 pub fn process(parts: &[Part<'_>], region: Rect, save_dir: Option<&Path>, clip: &mut dyn ClipApi, now: &LocalTime, out: &Output) -> Made {
-    process_items(parts, region, &[], false, save_dir, clip, now, out)
+    process_items(parts, region, &[], false, save_dir.map(|d| Ok(d.to_path_buf())), clip, now, out)
 }
 
 /// The steps. `items`: the annotations, drawn onto the cut at the capture's own pixels before anything is made of it. `save_dir`:
-/// `Some` writes the file there too (the setting that saves every snip).
+/// `Some` writes the file there too (the setting that saves every snip), or says why there is no folder for it.
 #[allow(clippy::too_many_arguments)]
-pub fn process_items(parts: &[Part<'_>], region: Rect, items: &[Item], connect_steps: bool, save_dir: Option<&Path>, clip: &mut dyn ClipApi, now: &LocalTime, out: &Output) -> Made {
+pub fn process_items(parts: &[Part<'_>], region: Rect, items: &[Item], connect_steps: bool, save_dir: Option<Result<PathBuf, SaveError>>, clip: &mut dyn ClipApi, now: &LocalTime, out: &Output) -> Made {
     let Some(mut frame) = crop_parts(parts, region) else {
         return Made { outcome: Outcome { size: None, copied: Err("the region could not be cut".into()), saved: None, has_png: false }, file: None, kept: None };
     };
@@ -127,7 +129,7 @@ pub fn process_items(parts: &[Part<'_>], region: Rect, items: &[Item], connect_s
         _ => Err("the picture could not be encoded".to_string()),
     };
     let saved = match (save_dir, &file) {
-        (Some(dir), Some(f)) => Some(save_file(dir, &f.bytes, &out.stem, f.ext, now).map_err(|e| e.to_string())),
+        (Some(dir), Some(f)) => Some(dir.and_then(|dir| Ok(save_file(&dir, &f.bytes, &out.stem, f.ext, now)?))),
         _ => None,
     };
     Made { outcome: Outcome { size: Some(size), copied, saved, has_png: file.is_some() }, file, kept }
@@ -181,11 +183,11 @@ pub fn crop_annotated(sources: &[Source], region: Rect, items: &[Item], connect_
 /// The real thing, for a thread of its own: the clipboard, the folder and the clock are the system's.
 pub fn run(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool, settings: &Settings, out: &Output) -> Made {
     let parts: Vec<Part<'_>> = sources.iter().map(Source::part).collect();
-    let dir = if settings.autosave { settings.save_folder() } else { None };
     let now = crate::snip::save::local_time();
+    let dir = settings.autosave.then(|| settings.target_folder(&now));
     #[cfg(debug_assertions)]
     if crate::testhook::no_clipboard() {
-        let made = process_items(&parts, region, items, connect_steps, dir.as_deref(), &mut NullClipboard, &now, out);
+        let made = process_items(&parts, region, items, connect_steps, dir, &mut NullClipboard, &now, out);
         // (a test run reads the result from a file it names: the clipboard is not touched)
         if let (Some(path), Some(f)) = (std::env::var_os("HYPERSNIP_TEST_OUT"), &made.file) {
             let _ = std::fs::write(path, f.bytes.as_slice());
@@ -193,15 +195,16 @@ pub fn run(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool
         return made;
     }
     match SystemClipboard::new() {
-        Ok(mut clip) => process_items(&parts, region, items, connect_steps, dir.as_deref(), &mut clip, &now, out),
-        Err(e) => process_items(&parts, region, items, connect_steps, dir.as_deref(), &mut NoClipboard(e), &now, out),
+        Ok(mut clip) => process_items(&parts, region, items, connect_steps, dir, &mut clip, &now, out),
+        Err(e) => process_items(&parts, region, items, connect_steps, dir, &mut NoClipboard(e), &now, out),
     }
 }
 
 /// `Save`: writes the file to the save folder under the name for this moment. Runs on a thread of its own.
-pub fn save_now(file: &FileBytes, settings: &Settings, stem: &str) -> Result<std::path::PathBuf, String> {
-    let dir = settings.save_folder().ok_or_else(|| "the Pictures folder could not be found".to_string())?;
-    save_file(&dir, &file.bytes, stem, file.ext, &crate::snip::save::local_time()).map_err(|e| e.to_string())
+pub fn save_now(file: &FileBytes, settings: &Settings, stem: &str) -> Result<PathBuf, SaveError> {
+    let now = crate::snip::save::local_time();
+    let dir = settings.target_folder(&now)?;
+    Ok(save_file(&dir, &file.bytes, stem, file.ext, &now)?)
 }
 
 #[cfg(test)]
@@ -295,7 +298,7 @@ mod tests {
         let region = Rect::new(-90, 10, -30, 60);
         let mut d = Doc::new(region, Rect::new(-100, 0, 0, 80), 1.0, Color(255, 0, 0));
         d.tool = Tool::Rect;
-        let mut it = d.new_item(Kind::Rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
+        let mut it = d.new_item(Kind::rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
         it.width = 4.0;
         let mut clip = Fake::default();
         let made = process_items(&[part], region, &[it], false, None, &mut clip, &NOW, &out());
@@ -391,6 +394,26 @@ mod tests {
         assert!(matches!(made.outcome.copied, Ok(Written::All)));
         assert!(matches!(made.outcome.saved, Some(Err(_))));
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_missing_project_folder_is_reported_and_the_snip_is_copied() {
+        use crate::settings::Project;
+        let s = Scratch::new("project");
+        let project = Project { name: "Website".into(), folder: s.0.join("web").to_string_lossy().into_owned() };
+        let settings = Settings { save_dir: s.0.join("normal").to_string_lossy().into_owned(), projects: vec![project.clone()], active_project: "Website".into(), ..Settings::default() };
+        let (a, b) = (marked(200, 100, 1), marked(120, 300, 2));
+        let mut clip = Fake::default();
+        let made = process_items(&two_monitors(&a, &b), Rect::new(10, 10, 60, 40), &[], false, Some(settings.target_folder(&NOW)), &mut clip, &NOW, &out());
+        assert_eq!(made.outcome.copied, Ok(Written::All));
+        assert_eq!(made.outcome.saved, Some(Err(SaveError::ProjectMissing(project.clone()))));
+        assert!(!crate::shot::plan::went_well(&made.outcome), "said whatever follows a snip");
+        assert!(!s.0.exists(), "neither the project's folder nor the normal one is made");
+        // Save in the notice says the same, and works once the folder is back
+        let file = made.file.unwrap();
+        assert_eq!(save_now(&file, &settings, "Snip"), Err(SaveError::ProjectMissing(project)));
+        std::fs::create_dir_all(s.0.join("web")).unwrap();
+        assert!(save_now(&file, &settings, "Snip").unwrap().starts_with(s.0.join("web")));
     }
 
     #[test]
