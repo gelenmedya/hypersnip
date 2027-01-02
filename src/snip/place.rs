@@ -50,6 +50,8 @@ struct Held {
     want: Option<Rect>,
     /// An overlay: the system's pointer is hidden over it, the overlay draws its own cross (the toolbar and the notice keep it).
     no_pointer: bool,
+    /// Where an overlay keeps the system's pointer all the same (device px of the virtual screen): over buttons of its own.
+    pointer_over: Option<Rect>,
 }
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -93,11 +95,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
     // The overlay draws its own cross at the pointer. The toolkit's cross cursor was not put up on these windows (they never become
     // active), so the arrow stayed beside the drawn cross (2026-12-14); over the client area the pointer is taken away instead.
-    if msg == WM_SETCURSOR && (lp.0 & 0xFFFF) as u32 == HTCLIENT && held().iter().any(|h| h.hwnd == key && h.no_pointer) {
-        unsafe {
-            SetCursor(None);
+    // Over the overlay's own buttons it stays, as over the tool bar: Windows moves it without a repaint.
+    if msg == WM_SETCURSOR && (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+        let overlay = held().iter().find(|h| h.hwnd == key && h.no_pointer).map(|h| h.pointer_over);
+        if overlay.is_some_and(|keep| keep.zip(cursor()).is_none_or(|(r, (x, y))| !r.contains(x, y))) {
+            unsafe {
+                SetCursor(None);
+            }
+            return LRESULT(1);
         }
-        return LRESULT(1);
     }
     match msg {
         WM_WINDOWPOSCHANGING => {
@@ -173,6 +179,13 @@ pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the overlay `hwnd` keeps the system's pointer (device px of the virtual screen); nowhere with `None`.
+pub fn keep_pointer_over(hwnd: isize, place: Option<Rect>) {
+    if let Some(h) = held().iter_mut().find(|h| h.hwnd == hwnd) {
+        h.pointer_over = place;
+    }
+}
+
 /// Puts the snip's procedure in front of the toolkit's on this window, once (it answers a click's activation itself, and the overlays'
 /// guard holds their rectangle). A second call finds it there and does nothing.
 fn install_proc(hwnd: isize) -> anyhow::Result<()> {
@@ -183,7 +196,7 @@ fn install_proc(hwnd: isize) -> anyhow::Result<()> {
     if old == 0 {
         anyhow::bail!("the window procedure of {hwnd:#x} could not be replaced");
     }
-    held().push(Held { hwnd, prev: old, want: None, no_pointer: false });
+    held().push(Held { hwnd, prev: old, want: None, no_pointer: false, pointer_over: None });
     Ok(())
 }
 

@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::Global;
 
+use crate::snip::pattern;
+use crate::snip::save::LocalTime;
+
 /// The picture format of a saved snip. The clipboard gets a PNG and the old bitmap formats whatever this says, unless
 /// [`Settings::copy_file`] is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +89,10 @@ impl AfterSnip {
 pub struct Settings {
     /// Where snips are saved; empty is `Pictures\Screenshots`.
     pub save_dir: String,
+    /// Snips are sorted into sub folders of the save folder, named by `sub_folder` (off by default).
+    pub sub_folder_on: bool,
+    /// The sub folder pattern (`snip::pattern`).
+    pub sub_folder: String,
     /// Last folder picked in the "Save As" dialog; empty falls back to `save_folder()`.
     pub last_save_as_dir: String,
     /// Save every snip without asking (the notice's Save button is then not offered).
@@ -93,6 +100,9 @@ pub struct Settings {
     /// A region is copied as soon as it is drawn, with no annotation step (the way Snipping Tool's Win+Shift+S works). Off: the
     /// annotation bar comes up and Enter or Ctrl+C finishes the snip.
     pub instant: bool,
+    /// While a region is chosen, a loupe beside the pointer shows the pixels around it (`shot/loupe.rs`). Off by default; the arrow
+    /// keys move the pointer with or without it.
+    pub snip_loupe: bool,
     pub format: Format,
     /// JPEG quality, 1 to 100.
     pub quality: u8,
@@ -116,17 +126,23 @@ pub struct Settings {
     pub auto_ocr: bool,
     /// A pinned picture has no line around it (issue 21).
     pub pin_borderless: bool,
+    /// Texts and marker labels read a small markdown set (`annot/markup.rs`). Off by default: every sign is shown as typed.
+    pub markdown: bool,
 }
 
 pub const DEFAULT_QUALITY: u8 = 90;
+pub const DEFAULT_SUB_FOLDER: &str = "%y-%mo";
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             save_dir: String::new(),
+            sub_folder_on: false,
+            sub_folder: DEFAULT_SUB_FOLDER.into(),
             last_save_as_dir: String::new(),
             autosave: false,
             instant: false,
+            snip_loupe: false,
             format: Format::Png,
             quality: DEFAULT_QUALITY,
             copy_file: false,
@@ -138,6 +154,7 @@ impl Default for Settings {
             ocr_language: String::new(),
             auto_ocr: false,
             pin_borderless: false,
+            markdown: false,
         }
     }
 }
@@ -151,6 +168,12 @@ impl Settings {
         if let Some(v) = table.get("save_dir").and_then(|v| v.as_str()) {
             s.save_dir = v.trim().to_string();
         }
+        if let Some(v) = table.get("sub_folder_on").and_then(|v| v.as_bool()) {
+            s.sub_folder_on = v;
+        }
+        if let Some(v) = table.get("sub_folder").and_then(|v| v.as_str()) {
+            s.sub_folder = v.trim().to_string();
+        }
         if let Some(v) = table.get("last_save_as_dir").and_then(|v| v.as_str()) {
             s.last_save_as_dir = v.trim().to_string();
         }
@@ -159,6 +182,9 @@ impl Settings {
         }
         if let Some(v) = table.get("instant").and_then(|v| v.as_bool()) {
             s.instant = v;
+        }
+        if let Some(v) = table.get("snip_loupe").and_then(|v| v.as_bool()) {
+            s.snip_loupe = v;
         }
         if let Some(f) = table.get("format").and_then(|v| v.as_str()).and_then(Format::from_code) {
             s.format = f;
@@ -196,17 +222,23 @@ impl Settings {
         if let Some(v) = table.get("pin_borderless").and_then(|v| v.as_bool()) {
             s.pin_borderless = v;
         }
+        if let Some(v) = table.get("markdown").and_then(|v| v.as_bool()) {
+            s.markdown = v;
+        }
         Ok(s)
     }
 
     pub fn to_toml(&self) -> String {
         let mut t = toml::Table::new();
         t.insert("save_dir".into(), self.save_dir.clone().into());
+        t.insert("sub_folder_on".into(), self.sub_folder_on.into());
+        t.insert("sub_folder".into(), self.sub_folder.clone().into());
         if !self.last_save_as_dir.is_empty() {
             t.insert("last_save_as_dir".into(), self.last_save_as_dir.clone().into());
         }
         t.insert("autosave".into(), self.autosave.into());
         t.insert("instant".into(), self.instant.into());
+        t.insert("snip_loupe".into(), self.snip_loupe.into());
         t.insert("format".into(), self.format.code().into());
         t.insert("quality".into(), i64::from(self.quality).into());
         t.insert("copy_file".into(), self.copy_file.into());
@@ -218,6 +250,7 @@ impl Settings {
         t.insert("ocr_language".into(), self.ocr_language.clone().into());
         t.insert("auto_ocr".into(), self.auto_ocr.into());
         t.insert("pin_borderless".into(), self.pin_borderless.into());
+        t.insert("markdown".into(), self.markdown.into());
         t.to_string()
     }
 
@@ -229,8 +262,32 @@ impl Settings {
         crate::snip::save::screenshots_dir()
     }
 
-    /// Initial folder for the "Save As" dialog: the last picked folder if it still exists, else [`Self::save_folder`].
+    /// The pattern in use: an emptied field means the default one.
+    pub fn sub_pattern(&self) -> &str {
+        if self.sub_folder.is_empty() { DEFAULT_SUB_FOLDER } else { &self.sub_folder }
+    }
+
+    /// The folder a file saved at `now` goes to: the save folder, or its sub folder by the pattern. A pattern with a running number
+    /// uses one up, so ask once per file, from a worker thread.
+    pub fn target_folder(&self, now: &LocalTime) -> Option<PathBuf> {
+        let base = self.save_folder()?;
+        if !self.sub_folder_on {
+            return Some(base);
+        }
+        let number = if pattern::uses_number(self.sub_pattern()) { pattern::take_number() } else { 0 };
+        Some(base.join(pattern::expand(self.sub_pattern(), now, &pattern::vars(now, number))))
+    }
+
+    /// Initial folder for the "Save As" dialog. With sub folders on, the one the pattern names now (the save folder while it is not
+    /// there yet); else the last picked folder if it still exists, else [`Self::save_folder`].
     pub fn save_as_initial_dir(&self) -> Option<PathBuf> {
+        if self.sub_folder_on {
+            let base = self.save_folder()?;
+            let now = crate::snip::save::local_time();
+            let number = if pattern::uses_number(self.sub_pattern()) { pattern::peek_number() } else { 0 };
+            let sub = base.join(pattern::expand(self.sub_pattern(), &now, &pattern::vars(&now, number)));
+            return Some(if sub.is_dir() { sub } else { base });
+        }
         if !self.last_save_as_dir.is_empty() {
             let p = PathBuf::from(&self.last_save_as_dir);
             if p.is_dir() {
@@ -320,7 +377,7 @@ mod tests {
     #[test]
     fn the_defaults_do_nothing_beyond_the_clipboard() {
         let s = Settings::default();
-        assert!(!s.autosave && !s.instant && !s.copy_file && !s.start_with_windows && !s.pin_borderless);
+        assert!(!s.autosave && !s.instant && !s.snip_loupe && !s.copy_file && !s.start_with_windows && !s.pin_borderless);
         assert!(s.sound, "the snip sound is on until turned off, as in rustyfiles' built-in snip");
         assert!(s.hotkey.is_empty() && s.save_dir.is_empty());
         assert_eq!((s.format, s.quality), (Format::Png, 90));
@@ -329,7 +386,7 @@ mod tests {
 
     #[test]
     fn it_round_trips() {
-        let s = Settings { save_dir: r"D:\shots".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true };
+        let s = Settings { save_dir: r"D:\shots".into(), sub_folder_on: true, sub_folder: r"%y\%mo".into(), last_save_as_dir: r"E:\other".into(), autosave: true, instant: true, snip_loupe: true, format: Format::Jpeg, quality: 72, copy_file: true, hotkey: "Ctrl+Alt+S".into(), start_with_windows: true, after_snip: AfterSnip::Windows, sound: false, gif_seconds: 15, ocr_language: "en-US".into(), auto_ocr: true, pin_borderless: true, markdown: true };
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 
@@ -388,6 +445,17 @@ mod tests {
     }
 
     #[test]
+    fn sub_folders_are_off_until_switched_on() {
+        let now = LocalTime { year: 2026, month: 12, day: 31, hour: 1, minute: 2, second: 3 };
+        let mut s = Settings { save_dir: r"D:\shots".into(), ..Settings::default() };
+        assert_eq!(s.target_folder(&now), Some(PathBuf::from(r"D:\shots")));
+        s.sub_folder_on = true;
+        assert_eq!(s.target_folder(&now), Some(PathBuf::from(r"D:\shots\2026-12")));
+        s.sub_folder.clear();
+        assert_eq!(s.target_folder(&now), Some(PathBuf::from(r"D:\shots\2026-12")), "an emptied field is the default pattern");
+    }
+
+    #[test]
     fn last_save_as_dir_round_trips_and_prefers_existing_folder() {
         let dir = std::env::temp_dir();
         let s = Settings { last_save_as_dir: dir.to_string_lossy().into_owned(), ..Settings::default() };
@@ -398,4 +466,12 @@ mod tests {
         let missing = Settings { last_save_as_dir: r"Z:\definitely-does-not-exist-hypersnip".into(), save_dir: r"C:\Fallback".into(), ..Settings::default() };
         assert_eq!(missing.save_as_initial_dir(), Some(PathBuf::from(r"C:\Fallback")));
     }
+    #[test]
+    fn markdown_is_off_until_switched_on() {
+        assert!(!Settings::default().markdown);
+        let on = Settings { markdown: true, ..Settings::default() };
+        assert!(Settings::parse(&on.to_toml()).unwrap().markdown);
+        assert!(!Settings::parse("markdown = \"yes\"").unwrap().markdown, "a wrong value is the default");
+    }
+
 }

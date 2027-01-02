@@ -102,6 +102,48 @@
   "en": "Censor"
  },
  {
+  "id": "589a6ba3",
+  "key": "Cut out an area",
+  "tr": "Cut out an area",
+  "en": "Cut out an area"
+ },
+ {
+  "id": "700b2b05",
+  "key": "Eraser",
+  "tr": "Eraser",
+  "en": "Eraser"
+ },
+ {
+  "id": "32184168",
+  "key": "Fill",
+  "tr": "Fill",
+  "en": "Fill"
+ },
+ {
+  "id": "a7c3ada4",
+  "key": "Magnifying glass",
+  "tr": "Magnifying glass",
+  "en": "Magnifying glass"
+ },
+ {
+  "id": "48bf9f46",
+  "key": "Cut the area (Ctrl+X)",
+  "tr": "Cut the area (Ctrl+X)",
+  "en": "Cut the area (Ctrl+X)"
+ },
+ {
+  "id": "e2b42aae",
+  "key": "Copy the area (Ctrl+C)",
+  "tr": "Copy the area (Ctrl+C)",
+  "en": "Copy the area (Ctrl+C)"
+ },
+ {
+  "id": "a481a94b",
+  "key": "Paste (Ctrl+V)",
+  "tr": "Paste (Ctrl+V)",
+  "en": "Paste (Ctrl+V)"
+ },
+ {
   "id": "6e3b9647",
   "key": "Spotlight",
   "tr": "Spotlight",
@@ -112,6 +154,192 @@
   "key": "Crop",
   "tr": "Crop",
   "en": "Crop"
+ },
+ {
+  "id": "c7aa75d2",
+  "key": "Sort into sub folders",
+  "tr": "Sort into sub folders",
+  "en": "Sort into sub folders"
+ },
+ {
+  "id": "93c25f83",
+  "key": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern",
+  "tr": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern",
+  "en": "Saved snips and GIFs go into a folder inside the save folder, named by a pattern"
+ },
+ {
+  "id": "457e3fed",
+  "key": "Sub folder pattern",
+  "tr": "Sub folder pattern",
+  "en": "Sub folder pattern"
+ },
+ {
+  "id": "0f317948",
+  "key": "Insert",
+  "tr": "Insert",
+  "en": "Insert"
+ },
+ {
+  "id": "7a78b5c5",
+  "key": "Date and time",
+  "tr": "Date and time",
+  "en": "Date and time"
+ },
+ {
+  "id": "7e3a55d3",
+  "key": "Incremental",
+  "tr": "Incremental",
+  "en": "Incremental"
+ },
+ {
+  "id": "4115d182",
+  "key": "Random",
+  "tr": "Random",
+  "en": "Random"
+ },
+ {
+  "id": "d76345b8",
+  "key": "Computer",
+  "tr": "Computer",
+  "en": "Computer"
+ },
+ {
+  "id": "155ee43c",
+  "key": "Year",
+  "tr": "Year",
+  "en": "Year"
+ },
+ {
+  "id": "09c0bc4b",
+  "key": "Year (2 digits)",
+  "tr": "Year (2 digits)",
+  "en": "Year (2 digits)"
+ },
+ {
+  "id": "a8761ba5",
+  "key": "Month",
+  "tr": "Month",
+  "en": "Month"
+ },
+ {
+  "id": "0a400b9e",
+  "key": "Month name (local language)",
+  "tr": "Month name (local language)",
+  "en": "Month name (local language)"
+ },
+ {
+  "id": "e7289b8f",
+  "key": "Month name (English)",
+  "tr": "Month name (English)",
+  "en": "Month name (English)"
+ },
+ {
+  "id": "4875bac6",
+  "key": "Day name (local language)",
+  "tr": "Day name (local language)",
+  "en": "Day name (local language)"
+ },
+ {
+  "id": "1e8d0f77",
+  "key": "Day name (English)",
+  "tr": "Day name (English)",
+  "en": "Day name (English)"
+ },
+ {
+  "id": "97c6ca43",
+  "key": "Week of year",
+  "tr": "Week of year",
+  "en": "Week of year"
+ },
+ {
+  "id": "4954229d",
+  "key": "Day",
+  "tr": "Day",
+  "en": "Day"
+ },
+ {
+  "id": "36310b2f",
+  "key": "Hour",
+  "tr": "Hour",
+  "en": "Hour"
+ },
+ {
+  "id": "2643df89",
+  "key": "Minute",
+  "tr": "Minute",
+  "en": "Minute"
+ },
+ {
+  "id": "f486b7fd",
+  "key": "Second",
+  "tr": "Second",
+  "en": "Second"
+ },
+ {
+  "id": "1a1506c7",
+  "key": "AM or PM",
+  "tr": "AM or PM",
+  "en": "AM or PM"
+ },
+ {
+  "id": "896ba0dc",
+  "key": "Running number (%i{4} gives 0042)",
+  "tr": "Running number (%i{4} gives 0042)",
+  "en": "Running number (%i{4} gives 0042)"
+ },
+ {
+  "id": "efaf271a",
+  "key": "Running number with letters",
+  "tr": "Running number with letters",
+  "en": "Running number with letters"
+ },
+ {
+  "id": "694541bc",
+  "key": "Running number, hexadecimal",
+  "tr": "Running number, hexadecimal",
+  "en": "Running number, hexadecimal"
+ },
+ {
+  "id": "2c47d011",
+  "key": "Random digit (%rn{4} gives four)",
+  "tr": "Random digit (%rn{4} gives four)",
+  "en": "Random digit (%rn{4} gives four)"
+ },
+ {
+  "id": "320aef7a",
+  "key": "Random letter or digit",
+  "tr": "Random letter or digit",
+  "en": "Random letter or digit"
+ },
+ {
+  "id": "bd3895ac",
+  "key": "Random hexadecimal digit",
+  "tr": "Random hexadecimal digit",
+  "en": "Random hexadecimal digit"
+ },
+ {
+  "id": "151da3bf",
+  "key": "Random identifier (GUID)",
+  "tr": "Random identifier (GUID)",
+  "en": "Random identifier (GUID)"
+ },
+ {
+  "id": "e9e790eb",
+  "key": "Computer name",
+  "tr": "Computer name",
+  "en": "Computer name"
+ },
+ {
+  "id": "5a6db215",
+  "key": "User name",
+  "tr": "User name",
+  "en": "User name"
+ },
+ {
+  "id": "94e68ff3",
+  "key": "Example: {folder}",
+  "tr": "Example: {folder}",
+  "en": "Example: {folder}"
  },
  {
   "id": "13f6f229",
@@ -142,6 +370,1146 @@
   "key": "Connect steps",
   "tr": "Connect steps",
   "en": "Connect steps"
+ },
+ {
+  "id": "00470385",
+  "key": "Line options",
+  "tr": "Line options",
+  "en": "Line options"
+ },
+ {
+  "id": "d7d630be",
+  "key": "Route",
+  "tr": "Route",
+  "en": "Route"
+ },
+ {
+  "id": "5467ec76",
+  "key": "Style",
+  "tr": "Style",
+  "en": "Style"
+ },
+ {
+  "id": "0ae8097f",
+  "key": "Start",
+  "tr": "Start",
+  "en": "Start"
+ },
+ {
+  "id": "cf93764a",
+  "key": "End",
+  "tr": "End",
+  "en": "End"
+ },
+ {
+  "id": "4f0ff167",
+  "key": "Straight",
+  "tr": "Straight",
+  "en": "Straight"
+ },
+ {
+  "id": "b9febc10",
+  "key": "Elbow",
+  "tr": "Elbow",
+  "en": "Elbow"
+ },
+ {
+  "id": "17ff1670",
+  "key": "Curved",
+  "tr": "Curved",
+  "en": "Curved"
+ },
+ {
+  "id": "56fbec94",
+  "key": "Solid",
+  "tr": "Solid",
+  "en": "Solid"
+ },
+ {
+  "id": "e002c7dc",
+  "key": "Dashed",
+  "tr": "Dashed",
+  "en": "Dashed"
+ },
+ {
+  "id": "342a220d",
+  "key": "Dotted",
+  "tr": "Dotted",
+  "en": "Dotted"
+ },
+ {
+  "id": "ae772900",
+  "key": "Open arrow",
+  "tr": "Open arrow",
+  "en": "Open arrow"
+ },
+ {
+  "id": "beb8b712",
+  "key": "Hollow triangle",
+  "tr": "Hollow triangle",
+  "en": "Hollow triangle"
+ },
+ {
+  "id": "df593b47",
+  "key": "Diamond",
+  "tr": "Diamond",
+  "en": "Diamond"
+ },
+ {
+  "id": "85ca7d0a",
+  "key": "Hollow diamond",
+  "tr": "Hollow diamond",
+  "en": "Hollow diamond"
+ },
+ {
+  "id": "812746a9",
+  "key": "Circle",
+  "tr": "Circle",
+  "en": "Circle"
+ },
+ {
+  "id": "dbbc7dba",
+  "key": "Bar",
+  "tr": "Bar",
+  "en": "Bar"
+ },
+ {
+  "id": "4389d124",
+  "key": "Rectangle options",
+  "tr": "Rectangle options",
+  "en": "Rectangle options"
+ },
+ {
+  "id": "0cad6f57",
+  "key": "Border",
+  "tr": "Border",
+  "en": "Border"
+ },
+ {
+  "id": "745b05b9",
+  "key": "Corners",
+  "tr": "Corners",
+  "en": "Corners"
+ },
+ {
+  "id": "ae4c2c0c",
+  "key": "Fill colour",
+  "tr": "Fill colour",
+  "en": "Fill colour"
+ },
+ {
+  "id": "afdc1b96",
+  "key": "Layer",
+  "tr": "Layer",
+  "en": "Layer"
+ },
+ {
+  "id": "de1f0406",
+  "key": "Opacity",
+  "tr": "Opacity",
+  "en": "Opacity"
+ },
+ {
+  "id": "e721ee99",
+  "key": "Sharp corners",
+  "tr": "Sharp corners",
+  "en": "Sharp corners"
+ },
+ {
+  "id": "160095ae",
+  "key": "Small corners",
+  "tr": "Small corners",
+  "en": "Small corners"
+ },
+ {
+  "id": "d4fa2c96",
+  "key": "Large corners",
+  "tr": "Large corners",
+  "en": "Large corners"
+ },
+ {
+  "id": "ebc54243",
+  "key": "No fill",
+  "tr": "No fill",
+  "en": "No fill"
+ },
+ {
+  "id": "65930f3d",
+  "key": "Hachure",
+  "tr": "Hachure",
+  "en": "Hachure"
+ },
+ {
+  "id": "fa0db6c5",
+  "key": "Solid fill",
+  "tr": "Solid fill",
+  "en": "Solid fill"
+ },
+ {
+  "id": "4c70c175",
+  "key": "Zigzag",
+  "tr": "Zigzag",
+  "en": "Zigzag"
+ },
+ {
+  "id": "27fab220",
+  "key": "Cross-hatch",
+  "tr": "Cross-hatch",
+  "en": "Cross-hatch"
+ },
+ {
+  "id": "879266c9",
+  "key": "Dots",
+  "tr": "Dots",
+  "en": "Dots"
+ },
+ {
+  "id": "492b3d35",
+  "key": "Sunburst",
+  "tr": "Sunburst",
+  "en": "Sunburst"
+ },
+ {
+  "id": "59bd2c6d",
+  "key": "Dashed fill",
+  "tr": "Dashed fill",
+  "en": "Dashed fill"
+ },
+ {
+  "id": "5f785bba",
+  "key": "Zigzag lines",
+  "tr": "Zigzag lines",
+  "en": "Zigzag lines"
+ },
+ {
+  "id": "71508e90",
+  "key": "Same as the border",
+  "tr": "Same as the border",
+  "en": "Same as the border"
+ },
+ {
+  "id": "ec87ece7",
+  "key": "Background colour",
+  "tr": "Background colour",
+  "en": "Background colour"
+ },
+ {
+  "id": "46b9b09c",
+  "key": "Shape options",
+  "tr": "Shape options",
+  "en": "Shape options"
+ },
+ {
+  "id": "bafc0abd",
+  "key": "Background",
+  "tr": "Background",
+  "en": "Background"
+ },
+ {
+  "id": "fa4b6736",
+  "key": "No background colour",
+  "tr": "No background colour",
+  "en": "No background colour"
+ },
+ {
+  "id": "f8dd03ef",
+  "key": "Shapes",
+  "tr": "Shapes",
+  "en": "Shapes"
+ },
+ {
+  "id": "d72f84dd",
+  "key": "Basic",
+  "tr": "Basic",
+  "en": "Basic"
+ },
+ {
+  "id": "b7cbdecf",
+  "key": "Arrows",
+  "tr": "Arrows",
+  "en": "Arrows"
+ },
+ {
+  "id": "1bcc105b",
+  "key": "Flowchart",
+  "tr": "Flowchart",
+  "en": "Flowchart"
+ },
+ {
+  "id": "78c728b9",
+  "key": "Call-outs",
+  "tr": "Call-outs",
+  "en": "Call-outs"
+ },
+ {
+  "id": "1dbfdba7",
+  "key": "Rounded Rectangle",
+  "tr": "Rounded Rectangle",
+  "en": "Rounded Rectangle"
+ },
+ {
+  "id": "c819c675",
+  "key": "Oval",
+  "tr": "Oval",
+  "en": "Oval"
+ },
+ {
+  "id": "1a6cf220",
+  "key": "Snip Single Corner",
+  "tr": "Snip Single Corner",
+  "en": "Snip Single Corner"
+ },
+ {
+  "id": "599905aa",
+  "key": "Snip Same Side Corners",
+  "tr": "Snip Same Side Corners",
+  "en": "Snip Same Side Corners"
+ },
+ {
+  "id": "20740442",
+  "key": "Snip Diagonal Corners",
+  "tr": "Snip Diagonal Corners",
+  "en": "Snip Diagonal Corners"
+ },
+ {
+  "id": "ef2a0569",
+  "key": "Snip and Round Single Corner",
+  "tr": "Snip and Round Single Corner",
+  "en": "Snip and Round Single Corner"
+ },
+ {
+  "id": "740362d6",
+  "key": "Round Single Corner",
+  "tr": "Round Single Corner",
+  "en": "Round Single Corner"
+ },
+ {
+  "id": "17f36508",
+  "key": "Round Same Side Corners",
+  "tr": "Round Same Side Corners",
+  "en": "Round Same Side Corners"
+ },
+ {
+  "id": "70be9a68",
+  "key": "Round Diagonal Corners",
+  "tr": "Round Diagonal Corners",
+  "en": "Round Diagonal Corners"
+ },
+ {
+  "id": "e58886a5",
+  "key": "Triangle",
+  "tr": "Triangle",
+  "en": "Triangle"
+ },
+ {
+  "id": "e4826b83",
+  "key": "Right Triangle",
+  "tr": "Right Triangle",
+  "en": "Right Triangle"
+ },
+ {
+  "id": "1b8df528",
+  "key": "Parallelogram",
+  "tr": "Parallelogram",
+  "en": "Parallelogram"
+ },
+ {
+  "id": "dff7f5fb",
+  "key": "Trapezoid",
+  "tr": "Trapezoid",
+  "en": "Trapezoid"
+ },
+ {
+  "id": "87860509",
+  "key": "Regular Pentagon",
+  "tr": "Regular Pentagon",
+  "en": "Regular Pentagon"
+ },
+ {
+  "id": "1db98d7b",
+  "key": "Hexagon",
+  "tr": "Hexagon",
+  "en": "Hexagon"
+ },
+ {
+  "id": "8f5cff23",
+  "key": "Heptagon",
+  "tr": "Heptagon",
+  "en": "Heptagon"
+ },
+ {
+  "id": "c308d2d8",
+  "key": "Octagon",
+  "tr": "Octagon",
+  "en": "Octagon"
+ },
+ {
+  "id": "9d7675fe",
+  "key": "Decagon",
+  "tr": "Decagon",
+  "en": "Decagon"
+ },
+ {
+  "id": "c1adcad1",
+  "key": "Dodecagon",
+  "tr": "Dodecagon",
+  "en": "Dodecagon"
+ },
+ {
+  "id": "cf479255",
+  "key": "Pie",
+  "tr": "Pie",
+  "en": "Pie"
+ },
+ {
+  "id": "1037a6f5",
+  "key": "Chord",
+  "tr": "Chord",
+  "en": "Chord"
+ },
+ {
+  "id": "c79d6c88",
+  "key": "Teardrop",
+  "tr": "Teardrop",
+  "en": "Teardrop"
+ },
+ {
+  "id": "5e7ac146",
+  "key": "Frame",
+  "tr": "Frame",
+  "en": "Frame"
+ },
+ {
+  "id": "75399e49",
+  "key": "Half Frame",
+  "tr": "Half Frame",
+  "en": "Half Frame"
+ },
+ {
+  "id": "bcab650f",
+  "key": "L-Shape",
+  "tr": "L-Shape",
+  "en": "L-Shape"
+ },
+ {
+  "id": "93130707",
+  "key": "Diagonal Stripe",
+  "tr": "Diagonal Stripe",
+  "en": "Diagonal Stripe"
+ },
+ {
+  "id": "b663d53b",
+  "key": "Cross",
+  "tr": "Cross",
+  "en": "Cross"
+ },
+ {
+  "id": "8a7eaf5d",
+  "key": "Plaque",
+  "tr": "Plaque",
+  "en": "Plaque"
+ },
+ {
+  "id": "52fed105",
+  "key": "Can",
+  "tr": "Can",
+  "en": "Can"
+ },
+ {
+  "id": "ee388640",
+  "key": "Cube",
+  "tr": "Cube",
+  "en": "Cube"
+ },
+ {
+  "id": "9b10c5cb",
+  "key": "Bevel",
+  "tr": "Bevel",
+  "en": "Bevel"
+ },
+ {
+  "id": "38af8f9c",
+  "key": "Right Arrow",
+  "tr": "Right Arrow",
+  "en": "Right Arrow"
+ },
+ {
+  "id": "5275bcc9",
+  "key": "Left Arrow",
+  "tr": "Left Arrow",
+  "en": "Left Arrow"
+ },
+ {
+  "id": "84cc17d9",
+  "key": "Up Arrow",
+  "tr": "Up Arrow",
+  "en": "Up Arrow"
+ },
+ {
+  "id": "f4a831ac",
+  "key": "Down Arrow",
+  "tr": "Down Arrow",
+  "en": "Down Arrow"
+ },
+ {
+  "id": "f5054a22",
+  "key": "Left-Right Arrow",
+  "tr": "Left-Right Arrow",
+  "en": "Left-Right Arrow"
+ },
+ {
+  "id": "e8ee9b22",
+  "key": "Up-Down Arrow",
+  "tr": "Up-Down Arrow",
+  "en": "Up-Down Arrow"
+ },
+ {
+  "id": "c84e90b7",
+  "key": "Quad Arrow",
+  "tr": "Quad Arrow",
+  "en": "Quad Arrow"
+ },
+ {
+  "id": "7c5e4706",
+  "key": "Left-Right-Up Arrow",
+  "tr": "Left-Right-Up Arrow",
+  "en": "Left-Right-Up Arrow"
+ },
+ {
+  "id": "e2557853",
+  "key": "Bent Arrow",
+  "tr": "Bent Arrow",
+  "en": "Bent Arrow"
+ },
+ {
+  "id": "2abbfe9d",
+  "key": "U-Turn Arrow",
+  "tr": "U-Turn Arrow",
+  "en": "U-Turn Arrow"
+ },
+ {
+  "id": "0c6abf1b",
+  "key": "Left-Up Arrow",
+  "tr": "Left-Up Arrow",
+  "en": "Left-Up Arrow"
+ },
+ {
+  "id": "7fcb8349",
+  "key": "Bent-Up Arrow",
+  "tr": "Bent-Up Arrow",
+  "en": "Bent-Up Arrow"
+ },
+ {
+  "id": "a6b3c07b",
+  "key": "Curved Right Arrow",
+  "tr": "Curved Right Arrow",
+  "en": "Curved Right Arrow"
+ },
+ {
+  "id": "d1a57af8",
+  "key": "Curved Left Arrow",
+  "tr": "Curved Left Arrow",
+  "en": "Curved Left Arrow"
+ },
+ {
+  "id": "8393e544",
+  "key": "Curved Up Arrow",
+  "tr": "Curved Up Arrow",
+  "en": "Curved Up Arrow"
+ },
+ {
+  "id": "3428b035",
+  "key": "Curved Down Arrow",
+  "tr": "Curved Down Arrow",
+  "en": "Curved Down Arrow"
+ },
+ {
+  "id": "5dd11423",
+  "key": "Striped Right Arrow",
+  "tr": "Striped Right Arrow",
+  "en": "Striped Right Arrow"
+ },
+ {
+  "id": "a81ae09b",
+  "key": "Notched Right Arrow",
+  "tr": "Notched Right Arrow",
+  "en": "Notched Right Arrow"
+ },
+ {
+  "id": "d7dc5df0",
+  "key": "Pentagon Arrow",
+  "tr": "Pentagon Arrow",
+  "en": "Pentagon Arrow"
+ },
+ {
+  "id": "93b97040",
+  "key": "Chevron",
+  "tr": "Chevron",
+  "en": "Chevron"
+ },
+ {
+  "id": "bf86a719",
+  "key": "Circular Arrow",
+  "tr": "Circular Arrow",
+  "en": "Circular Arrow"
+ },
+ {
+  "id": "6b8217bd",
+  "key": "Right Arrow Box",
+  "tr": "Right Arrow Box",
+  "en": "Right Arrow Box"
+ },
+ {
+  "id": "a21f411c",
+  "key": "Left Arrow Box",
+  "tr": "Left Arrow Box",
+  "en": "Left Arrow Box"
+ },
+ {
+  "id": "8103a60c",
+  "key": "Up Arrow Box",
+  "tr": "Up Arrow Box",
+  "en": "Up Arrow Box"
+ },
+ {
+  "id": "055a046d",
+  "key": "Down Arrow Box",
+  "tr": "Down Arrow Box",
+  "en": "Down Arrow Box"
+ },
+ {
+  "id": "97c3abd3",
+  "key": "Left-Right Arrow Box",
+  "tr": "Left-Right Arrow Box",
+  "en": "Left-Right Arrow Box"
+ },
+ {
+  "id": "c9f7ed82",
+  "key": "Quad Arrow Box",
+  "tr": "Quad Arrow Box",
+  "en": "Quad Arrow Box"
+ },
+ {
+  "id": "0a3d6d1a",
+  "key": "Process",
+  "tr": "Process",
+  "en": "Process"
+ },
+ {
+  "id": "6b71b934",
+  "key": "Alternate Process",
+  "tr": "Alternate Process",
+  "en": "Alternate Process"
+ },
+ {
+  "id": "be93ff03",
+  "key": "Decision",
+  "tr": "Decision",
+  "en": "Decision"
+ },
+ {
+  "id": "3f5279c5",
+  "key": "Data",
+  "tr": "Data",
+  "en": "Data"
+ },
+ {
+  "id": "e23f21fa",
+  "key": "Predefined Process",
+  "tr": "Predefined Process",
+  "en": "Predefined Process"
+ },
+ {
+  "id": "0474d601",
+  "key": "Internal Storage",
+  "tr": "Internal Storage",
+  "en": "Internal Storage"
+ },
+ {
+  "id": "f843faf4",
+  "key": "Document",
+  "tr": "Document",
+  "en": "Document"
+ },
+ {
+  "id": "70a7974f",
+  "key": "Multidocument",
+  "tr": "Multidocument",
+  "en": "Multidocument"
+ },
+ {
+  "id": "4aeeb200",
+  "key": "Terminator",
+  "tr": "Terminator",
+  "en": "Terminator"
+ },
+ {
+  "id": "04b7937a",
+  "key": "Preparation",
+  "tr": "Preparation",
+  "en": "Preparation"
+ },
+ {
+  "id": "b8856bbf",
+  "key": "Manual Input",
+  "tr": "Manual Input",
+  "en": "Manual Input"
+ },
+ {
+  "id": "f45dcdea",
+  "key": "Manual Operation",
+  "tr": "Manual Operation",
+  "en": "Manual Operation"
+ },
+ {
+  "id": "69e76c90",
+  "key": "Connector",
+  "tr": "Connector",
+  "en": "Connector"
+ },
+ {
+  "id": "889fd8dd",
+  "key": "Off-page Connector",
+  "tr": "Off-page Connector",
+  "en": "Off-page Connector"
+ },
+ {
+  "id": "0855387f",
+  "key": "Card",
+  "tr": "Card",
+  "en": "Card"
+ },
+ {
+  "id": "87a74fae",
+  "key": "Punched Tape",
+  "tr": "Punched Tape",
+  "en": "Punched Tape"
+ },
+ {
+  "id": "98daedb7",
+  "key": "Summing Junction",
+  "tr": "Summing Junction",
+  "en": "Summing Junction"
+ },
+ {
+  "id": "5ce477a4",
+  "key": "Or",
+  "tr": "Or",
+  "en": "Or"
+ },
+ {
+  "id": "9fa3a615",
+  "key": "Collate",
+  "tr": "Collate",
+  "en": "Collate"
+ },
+ {
+  "id": "8459a7f1",
+  "key": "Sort",
+  "tr": "Sort",
+  "en": "Sort"
+ },
+ {
+  "id": "30518e1e",
+  "key": "Extract",
+  "tr": "Extract",
+  "en": "Extract"
+ },
+ {
+  "id": "8b725bc7",
+  "key": "Merge",
+  "tr": "Merge",
+  "en": "Merge"
+ },
+ {
+  "id": "b76548ca",
+  "key": "Stored Data",
+  "tr": "Stored Data",
+  "en": "Stored Data"
+ },
+ {
+  "id": "20cc7478",
+  "key": "Delay",
+  "tr": "Delay",
+  "en": "Delay"
+ },
+ {
+  "id": "0ded87dd",
+  "key": "Sequential Access Storage",
+  "tr": "Sequential Access Storage",
+  "en": "Sequential Access Storage"
+ },
+ {
+  "id": "4d5207e0",
+  "key": "Magnetic Disk",
+  "tr": "Magnetic Disk",
+  "en": "Magnetic Disk"
+ },
+ {
+  "id": "b95519ef",
+  "key": "Direct Access Storage",
+  "tr": "Direct Access Storage",
+  "en": "Direct Access Storage"
+ },
+ {
+  "id": "5a05d9b5",
+  "key": "Display",
+  "tr": "Display",
+  "en": "Display"
+ },
+ {
+  "id": "824778fb",
+  "key": "Rectangular Speech Bubble",
+  "tr": "Rectangular Speech Bubble",
+  "en": "Rectangular Speech Bubble"
+ },
+ {
+  "id": "47343762",
+  "key": "Rounded Speech Bubble",
+  "tr": "Rounded Speech Bubble",
+  "en": "Rounded Speech Bubble"
+ },
+ {
+  "id": "b7d21979",
+  "key": "Oval Speech Bubble",
+  "tr": "Oval Speech Bubble",
+  "en": "Oval Speech Bubble"
+ },
+ {
+  "id": "b3975fc3",
+  "key": "Cloud Call-out",
+  "tr": "Cloud Call-out",
+  "en": "Cloud Call-out"
+ },
+ {
+  "id": "29c431f3",
+  "key": "Line Call-out 1",
+  "tr": "Line Call-out 1",
+  "en": "Line Call-out 1"
+ },
+ {
+  "id": "2ac43386",
+  "key": "Line Call-out 2",
+  "tr": "Line Call-out 2",
+  "en": "Line Call-out 2"
+ },
+ {
+  "id": "2bc43519",
+  "key": "Line Call-out 3",
+  "tr": "Line Call-out 3",
+  "en": "Line Call-out 3"
+ },
+ {
+  "id": "30a54143",
+  "key": "Accent Call-out 1",
+  "tr": "Accent Call-out 1",
+  "en": "Accent Call-out 1"
+ },
+ {
+  "id": "31a542d6",
+  "key": "Accent Call-out 2",
+  "tr": "Accent Call-out 2",
+  "en": "Accent Call-out 2"
+ },
+ {
+  "id": "32a54469",
+  "key": "Accent Call-out 3",
+  "tr": "Accent Call-out 3",
+  "en": "Accent Call-out 3"
+ },
+ {
+  "id": "8ac69ab2",
+  "key": "No Border Call-out 1",
+  "tr": "No Border Call-out 1",
+  "en": "No Border Call-out 1"
+ },
+ {
+  "id": "89c6991f",
+  "key": "No Border Call-out 2",
+  "tr": "No Border Call-out 2",
+  "en": "No Border Call-out 2"
+ },
+ {
+  "id": "88c6978c",
+  "key": "No Border Call-out 3",
+  "tr": "No Border Call-out 3",
+  "en": "No Border Call-out 3"
+ },
+ {
+  "id": "74c3eb5a",
+  "key": "Border and Accent Call-out 1",
+  "tr": "Border and Accent Call-out 1",
+  "en": "Border and Accent Call-out 1"
+ },
+ {
+  "id": "73c3e9c7",
+  "key": "Border and Accent Call-out 2",
+  "tr": "Border and Accent Call-out 2",
+  "en": "Border and Accent Call-out 2"
+ },
+ {
+  "id": "72c3e834",
+  "key": "Border and Accent Call-out 3",
+  "tr": "Border and Accent Call-out 3",
+  "en": "Border and Accent Call-out 3"
+ },
+ {
+  "id": "20251164",
+  "key": "Folded Corner",
+  "tr": "Folded Corner",
+  "en": "Folded Corner"
+ },
+ {
+  "id": "ff427d07",
+  "key": "To back",
+  "tr": "To back",
+  "en": "To back"
+ },
+ {
+  "id": "00274ea2",
+  "key": "One step back",
+  "tr": "One step back",
+  "en": "One step back"
+ },
+ {
+  "id": "d894d71a",
+  "key": "One step forward",
+  "tr": "One step forward",
+  "en": "One step forward"
+ },
+ {
+  "id": "67c522db",
+  "key": "To front",
+  "tr": "To front",
+  "en": "To front"
+ },
+ {
+  "id": "a77a5eb0",
+  "key": "Font",
+  "tr": "Font",
+  "en": "Font"
+ },
+ {
+  "id": "2c041143",
+  "key": "Text size",
+  "tr": "Text size",
+  "en": "Text size"
+ },
+ {
+  "id": "05e7d57e",
+  "key": "Align",
+  "tr": "Align",
+  "en": "Align"
+ },
+ {
+  "id": "bdd22217",
+  "key": "Align left",
+  "tr": "Align left",
+  "en": "Align left"
+ },
+ {
+  "id": "92e34a81",
+  "key": "Align centre",
+  "tr": "Align centre",
+  "en": "Align centre"
+ },
+ {
+  "id": "1a76ce88",
+  "key": "Align right",
+  "tr": "Align right",
+  "en": "Align right"
+ },
+ {
+  "id": "079c7c9d",
+  "key": "Align top",
+  "tr": "Align top",
+  "en": "Align top"
+ },
+ {
+  "id": "e3242f6f",
+  "key": "Align middle",
+  "tr": "Align middle",
+  "en": "Align middle"
+ },
+ {
+  "id": "695e85d9",
+  "key": "Align bottom",
+  "tr": "Align bottom",
+  "en": "Align bottom"
+ },
+ {
+  "id": "34874533",
+  "key": "Small text",
+  "tr": "Small text",
+  "en": "Small text"
+ },
+ {
+  "id": "994de429",
+  "key": "Medium text",
+  "tr": "Medium text",
+  "en": "Medium text"
+ },
+ {
+  "id": "9307b73b",
+  "key": "Large text",
+  "tr": "Large text",
+  "en": "Large text"
+ },
+ {
+  "id": "301d1f61",
+  "key": "Very large text",
+  "tr": "Very large text",
+  "en": "Very large text"
+ },
+ {
+  "id": "3b0fd077",
+  "key": "Normal font",
+  "tr": "Normal font",
+  "en": "Normal font"
+ },
+ {
+  "id": "7f7b82ba",
+  "key": "Hand-drawn font",
+  "tr": "Hand-drawn font",
+  "en": "Hand-drawn font"
+ },
+ {
+  "id": "2c6ac029",
+  "key": "Code font",
+  "tr": "Code font",
+  "en": "Code font"
+ },
+ {
+  "id": "0d7f0593",
+  "key": "Serif font",
+  "tr": "Serif font",
+  "en": "Serif font"
+ },
+ {
+  "id": "c4a03b60",
+  "key": "Left of the line",
+  "tr": "Left of the line",
+  "en": "Left of the line"
+ },
+ {
+  "id": "052df05d",
+  "key": "Above the line",
+  "tr": "Above the line",
+  "en": "Above the line"
+ },
+ {
+  "id": "1e4efe0b",
+  "key": "On the line",
+  "tr": "On the line",
+  "en": "On the line"
+ },
+ {
+  "id": "0e04f285",
+  "key": "Right of the line",
+  "tr": "Right of the line",
+  "en": "Right of the line"
+ },
+ {
+  "id": "36303d35",
+  "key": "Below the line",
+  "tr": "Below the line",
+  "en": "Below the line"
+ },
+ {
+  "id": "fe94bcf6",
+  "key": "Along the line: left",
+  "tr": "Along the line: left",
+  "en": "Along the line: left"
+ },
+ {
+  "id": "f37e162b",
+  "key": "Along the line: right",
+  "tr": "Along the line: right",
+  "en": "Along the line: right"
+ },
+ {
+  "id": "ed641fc8",
+  "key": "Along the line: centred",
+  "tr": "Along the line: centred",
+  "en": "Along the line: centred"
+ },
+ {
+  "id": "53950514",
+  "key": "Turn with line",
+  "tr": "Turn with line",
+  "en": "Turn with line"
+ },
+ {
+  "id": "9d21446a",
+  "key": "Font and size",
+  "tr": "Font and size",
+  "en": "Font and size"
+ },
+ {
+  "id": "fc996fb7",
+  "key": "Filled background",
+  "tr": "Filled background",
+  "en": "Filled background"
+ },
+ {
+  "id": "c2268d73",
+  "key": "Markdown in texts",
+  "tr": "Markdown in texts",
+  "en": "Markdown in texts"
+ },
+ {
+  "id": "f1d45226",
+  "key": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "tr": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets",
+  "en": "**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets"
+ },
+ {
+  "id": "2e75a7b1",
+  "key": "Bold (Ctrl+B)",
+  "tr": "Bold (Ctrl+B)",
+  "en": "Bold (Ctrl+B)"
+ },
+ {
+  "id": "4554f807",
+  "key": "Italic (Ctrl+I)",
+  "tr": "Italic (Ctrl+I)",
+  "en": "Italic (Ctrl+I)"
+ },
+ {
+  "id": "27d584a0",
+  "key": "Strikethrough (Ctrl+Shift+X)",
+  "tr": "Strikethrough (Ctrl+Shift+X)",
+  "en": "Strikethrough (Ctrl+Shift+X)"
+ },
+ {
+  "id": "a8310ffc",
+  "key": "Code (Ctrl+E)",
+  "tr": "Code (Ctrl+E)",
+  "en": "Code (Ctrl+E)"
+ },
+ {
+  "id": "386f2f49",
+  "key": "Large header",
+  "tr": "Large header",
+  "en": "Large header"
+ },
+ {
+  "id": "3dee429b",
+  "key": "Medium header",
+  "tr": "Medium header",
+  "en": "Medium header"
+ },
+ {
+  "id": "6a44eb61",
+  "key": "Small header",
+  "tr": "Small header",
+  "en": "Small header"
+ },
+ {
+  "id": "112b0203",
+  "key": "Bullet list",
+  "tr": "Bullet list",
+  "en": "Bullet list"
  },
  {
   "id": "45599092",
@@ -478,6 +1846,18 @@
   "key": "WebP is saved without loss, so the quality does not apply to it",
   "tr": "WebP is saved without loss, so the quality does not apply to it",
   "en": "WebP is saved without loss, so the quality does not apply to it"
+ },
+ {
+  "id": "68408a7e",
+  "key": "Magnifying glass while choosing a region",
+  "tr": "Magnifying glass while choosing a region",
+  "en": "Magnifying glass while choosing a region"
+ },
+ {
+  "id": "b8f7a74b",
+  "key": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "tr": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.",
+  "en": "Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way."
  },
  {
   "id": "09c17f20",
