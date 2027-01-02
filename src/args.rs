@@ -16,6 +16,8 @@ pub struct Args {
     /// `--resident`: what "Start with Windows" runs. No window opens; the process stays only to hold the hotkey, and ends at once when
     /// there is none.
     pub resident: bool,
+    /// `--companion`: started by rustyfiles to stay resident in the background waiting for `--snip` pipe signals even without its own hotkey.
+    pub companion: bool,
     /// `--open hypersnip:snip/<id>`: what a click on the Windows notification starts. Opens that kept snip again for drawing and
     /// saving (in the resident HyperSnip when there is one). Only the number is taken from the address.
     pub open: Option<u64>,
@@ -40,6 +42,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Args {
             "--snip" => out.snip = true,
             "--settings" => out.settings = true,
             "--resident" => out.resident = true,
+            "--companion" => out.companion = true,
             "--toast-activated" => out.toast_activated = true,
             "--copy" => out.copy = inline.or_else(|| it.next_if(|v| !v.starts_with("--"))).filter(|v| !v.is_empty()),
             "--open" => {
@@ -97,6 +100,13 @@ mod tests {
         assert_eq!(p(&["--lang", "--theme", "dark"]).theme.as_deref(), Some("dark"));
         assert!(p(&["--settings"]).settings);
         assert!(p(&["--resident", "--theme", "dark"]).resident);
+    }
+
+    #[test]
+    fn companion_flag_pairs_with_resident() {
+        let a = p(&["--resident", "--companion"]);
+        assert!(a.resident);
+        assert!(a.companion);
     }
 
     #[test]

@@ -491,6 +491,12 @@ impl Render for SettingsView {
                         switch("pin_borderless", s.pin_borderless, &look, cx, |this, cx| this.change(cx, |s| s.pin_borderless = !s.pin_borderless)),
                     ))
                     .child(row(
+                        "Capture mouse cursor",
+                        Some("Include the Windows pointer when taking screenshots"),
+                        &look,
+                        switch("capture_cursor", s.capture_cursor, &look, cx, |this, cx| this.change(cx, |s| s.capture_cursor = !s.capture_cursor)),
+                    ))
+                    .child(row(
                         text::after_snip(),
                         Some(if s.after_snip == AfterSnip::Windows { text::after_snip_windows_hint() } else { text::after_snip_hint() }),
                         &look,

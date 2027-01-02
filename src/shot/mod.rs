@@ -134,6 +134,10 @@ struct Session {
     /// The window in front that held the pointer, a game: it lets go of it only when it is not in front, and until then no area can be
     /// picked (Discord 2026-12-28). An overlay took the front from it; it gets it back when the overlay goes.
     held_by: Option<isize>,
+    /// Tracks last single-tap shortcut key (`Space`, `A`, `E`) for double-tap upgrades (`Crop`, `Arrow`, `FormatPainter`).
+    last_tool_key: Option<(u32, Instant)>,
+    /// Cursor position recorded right when the screenshot began (auto-placed when selecting `Tool::Cursor`).
+    captured_cursor: Option<(i32, i32)>,
 }
 
 impl Global for Session {}
@@ -267,21 +271,25 @@ pub fn revisit(id: u64, cx: &mut App) {
 
 fn start_with(revisit: Option<u64>, cx: &mut App) {
     crate::settings::reload(cx);
-    let had_session = close_session(cx).is_some();
-    if busy_for_start(cx) {
+    // Nested capture: when taking a fresh snip while an annotation session is already open,
+    // keep the current overlay, annotations, and toolbar visible while capturing so the user can snip inside a snip.
+    let nested = revisit.is_none() && cx.has_global::<Session>();
+    let had_session = if nested { false } else { close_session(cx).is_some() };
+    if CAPTURING.load(Ordering::Relaxed) || WORKING.load(Ordering::Relaxed) > 0 || (!nested && cx.has_global::<Session>()) {
         log::info!("snip: one is already going on");
         return;
     }
     // the last snip's notice (or overlay) is put away first; the screen needs a moment to show the desktop without it
-    let settle = cx.has_global::<NoticeHost>() || had_session;
+    let settle = !nested && (cx.has_global::<NoticeHost>() || had_session);
     close_notice_window(cx);
     CAPTURING.store(true, Ordering::Relaxed);
+    let capture_cursor = cx.try_global::<Settings>().is_some_and(|s| s.capture_cursor);
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-capture".into()).spawn(move || {
         if settle {
             std::thread::sleep(Duration::from_millis(90));
         }
-        let captured = crate::snip::capture::capture_all();
+        let captured = crate::snip::capture::capture_all(capture_cursor);
         let _ = tx.send(match revisit {
             None => captured.map(|c| (c, None)).map_err(Gone::No),
             Some(id) => captured.map_err(Gone::No).and_then(|c| lay_kept(c, id)),
@@ -302,7 +310,12 @@ fn start_with(revisit: Option<u64>, cx: &mut App) {
         cx.update(|cx| {
             CAPTURING.store(false, Ordering::Relaxed);
             match res {
-                Some(Ok(Ok((captured, chosen)))) => begin(captured, chosen, cx),
+                Some(Ok(Ok((captured, chosen)))) => {
+                    if nested {
+                        let _ = close_session(cx);
+                    }
+                    begin(captured, chosen, cx);
+                }
                 Some(Ok(Err(Gone::No(e)))) => fail(&format!("the screen could not be captured: {e}"), &[], cx),
                 Some(Ok(Err(Gone::Kept(e)))) => tell_gone(&e, cx),
                 Some(Err(_)) => fail("the capture thread ended without a picture", &[], cx),
@@ -410,6 +423,7 @@ pub fn active(cx: &App) -> bool {
 }
 
 /// A snip may start unless a picture is being taken, an overlay is up or a copy is being made (a notice does not hold one back).
+#[allow(dead_code)]
 fn busy_for_start(cx: &App) -> bool {
     CAPTURING.load(Ordering::Relaxed) || WORKING.load(Ordering::Relaxed) > 0 || cx.has_global::<Session>()
 }
@@ -464,12 +478,30 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
     let held_by = Some(crate::snip::place::foreground()).filter(|&w| w != 0 && !crate::snip::place::is_ours(w) && crate::snip::place::pointer_is_held());
     let pointer = crate::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
+    let sub_wins: Vec<_> = windows.iter().take(6).copied().collect();
+    let sub_limit = crate::snip::geom::virtual_screen(&monitors);
     let mut model = Model::new(monitors.clone(), windows);
     // (the window under the pointer is outlined from the first frame, before the pointer has moved)
     if let Some(p) = pointer {
         model.pointer_moved(p);
     }
     let state = cx.new(|_| State { model, sources: sources.clone(), annot: None, gif: false });
+    if chosen.is_none() && !sub_wins.is_empty() {
+        let st_sub = state.downgrade();
+        cx.spawn(async move |cx| {
+            let rects = cx.background_executor().spawn(async move { crate::snip::capture::list_sub_regions(&sub_wins, sub_limit) }).await;
+            let _ = cx.update(|cx| {
+                let Some(st) = st_sub.upgrade() else { return };
+                st.update(cx, |s, cx| {
+                    if s.annot.is_none() {
+                        s.model.set_sub_regions(rects);
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -590,7 +622,7 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
             }
         }
     });
-    cx.set_global(Session { state, overlays, toolbar, annot_bar: None, _tasks: vec![keys], _keys: grab, held_by });
+    cx.set_global(Session { state, overlays, toolbar, annot_bar: None, _tasks: vec![keys], _keys: grab, held_by, last_tool_key: None, captured_cursor: pointer });
     #[cfg(debug_assertions)]
     crate::testhook::run(cx);
 
@@ -746,8 +778,11 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     };
     let on = plan::notice_monitor(&region, &monitors);
     let Some(m) = monitors.get(on).copied() else { return };
+    let captured_cursor = cx.try_global::<Session>().and_then(|s| s.captured_cursor);
     state.update(cx, |s, cx| {
-        s.annot = Some(Annot::new(region, limit, m.scale));
+        let mut ann = Annot::new(region, limit, m.scale);
+        ann.doc.captured_cursor = captured_cursor.map(|(px, py)| (px as f32, py as f32));
+        s.annot = Some(ann);
         cx.notify();
     });
     // the mode toolbar goes (its modes were for choosing)
@@ -773,6 +808,13 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, _, cx| v.start_glass(cx));
                 });
+                // Re-assert topmost after overlay glass finishes initializing (only if bar is still alive).
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let _ = cx.update(|cx| {
+                    if handle.update(cx, |_, _, _| ()).is_ok() {
+                        crate::snip::place::place_small(hwnd, bar_rect);
+                    }
+                });
             })
             .detach();
         }
@@ -789,6 +831,25 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     }
 }
 
+/// Dynamically resizes and recenters the annotation bar window to hug the active tool's options.
+pub(crate) fn resize_annot_bar(bar_w: f32, cx: &mut App) {
+    let Some((state, handle)) = cx.try_global::<Session>().and_then(|s| s.annot_bar.map(|h| (s.state.clone(), h))) else { return };
+    let rect_opt = {
+        let st = state.read(cx);
+        st.annot.as_ref().and_then(|a| {
+            let mons = st.model.monitors();
+            let ix = plan::notice_monitor(&a.doc.sel, mons);
+            let m = mons.get(ix).or_else(|| mons.first()).copied()?;
+            Some(plan::annot_bar_rect_sized(&a.doc.sel, &m, bar_w))
+        })
+    };
+    if let Some(bar_rect) = rect_opt
+        && let Ok(hwnd) = handle.update(cx, |_, window, _| hwnd_of(window))
+    {
+        crate::snip::place::place_small(hwnd, bar_rect);
+    }
+}
+
 fn is_annotating(cx: &App) -> bool {
     cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.is_some())
 }
@@ -801,14 +862,120 @@ pub(crate) enum Ptr {
     Up,
 }
 
+pub(crate) fn annot_hover(pos: Option<(f32, f32)>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    state.update(cx, |s, cx| {
+        if let Some(a) = s.annot.as_mut() {
+            let mut changed = false;
+            if a.hover_pos != pos {
+                a.hover_pos = pos;
+                changed = true;
+            }
+            if a.handles_hidden
+                && let Some(p) = pos
+                && a.wheel_hide_pos.is_none_or(|wp| ((p.0 - wp.0).powi(2) + (p.1 - wp.1).powi(2)).sqrt() > 24.0 * a.doc.unit)
+            {
+                a.handles_hidden = false;
+                a.wheel_hide_pos = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+    });
+}
+
+/// Right-press on an existing object selects it and begins dragging immediately (returns `true` if handled).
+pub(crate) fn annot_right_down(p: (f32, f32), cx: &mut App) -> bool {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return false };
+    let hit = state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return false };
+        a.handles_hidden = false;
+        a.wheel_hide_pos = None;
+        if !a.doc.sel_f().contains(p) {
+            return false;
+        }
+        if a.gesture.right_press(&mut a.doc, p) {
+            cx.notify();
+            return true;
+        }
+        false
+    });
+    if hit {
+        annot_after(cx);
+    }
+    hit
+}
+
+pub(crate) fn annot_right_click(p: (f32, f32), double: bool, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let action = state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return 0u8 };
+        let inside = a.doc.sel_f().contains(p);
+        // Right-clicking on empty canvas or outside the capture frame deselects / exits tool / cancels.
+        if inside && a.doc.top_hit(p).is_some() {
+            return 0;
+        }
+        if double {
+            a.doc.finish_edit();
+            a.gesture.abort(&mut a.doc);
+            if a.doc.tool != Tool::Select {
+                a.doc.selected = None;
+                a.doc.set_tool(Tool::Select);
+                cx.notify();
+                return 2;
+            }
+            if a.doc.selected.take().is_some() {
+                cx.notify();
+                return 2;
+            }
+            cx.notify();
+            return 3;
+        }
+        if a.doc.selected.is_some() {
+            a.doc.finish_edit();
+            a.doc.selected = None;
+            cx.notify();
+            return 2;
+        }
+        if a.gesture.active() {
+            a.gesture.abort(&mut a.doc);
+            cx.notify();
+            return 2;
+        }
+        if a.doc.escape() {
+            cx.notify();
+            return 2;
+        }
+        if a.doc.tool != Tool::Select {
+            a.doc.set_tool(Tool::Select);
+            cx.notify();
+            return 2;
+        }
+        3
+    });
+    match action {
+        1 | 2 => annot_after(cx),
+        3 => cancel(cx),
+        _ => {}
+    }
+}
+
 pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App) {
+    annot_pointer_opts(kind, p, shift, false, 1, cx);
+}
+
+pub(crate) fn annot_pointer_opts(kind: Ptr, p: (f32, f32), shift: bool, alt: bool, click_count: usize, cx: &mut App) {
     use crate::annot::gesture::Done;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
     let done = state.update(cx, |s, cx| {
         let a = s.annot.as_mut()?;
         let r = match kind {
             Ptr::Down => {
-                a.gesture.press(&mut a.doc, p, shift);
+                a.handles_hidden = false;
+                a.wheel_hide_pos = None;
+                a.gesture.press_with_opts(&mut a.doc, p, shift, alt, click_count);
                 Done::Nothing
             }
             Ptr::Move => {
@@ -824,16 +991,35 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
         Some(r)
     });
     let Some(done) = done else { return };
+    if done == Done::Commit {
+        // defer so overlay windows are never closed from inside their own mouse-up handler
+        cx.defer(|cx| finish_annot(Finish::Save, cx));
+        return;
+    }
     if let Done::Pick(at) = done {
         let picked = state.read(cx).pixel_at((at.0.round() as i32, at.1.round() as i32));
         if let Some(c) = picked {
             state.update(cx, |s, cx| {
                 if let Some(a) = s.annot.as_mut() {
-                    a.doc.custom = Some(c);
+                    a.doc.record_picked_color(c);
                     a.doc.set_color(c);
                 }
                 cx.notify();
             });
+            #[cfg(debug_assertions)]
+            let skip_clip = crate::testhook::no_clipboard();
+            #[cfg(not(debug_assertions))]
+            let skip_clip = false;
+            if !skip_clip {
+                let hex = color_hex(c);
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = crate::snip::clip::write_text(&hex) {
+                            log::warn!("picker clipboard copy failed: {e}");
+                        }
+                    })
+                    .detach();
+            }
         }
     }
     if kind != Ptr::Move {
@@ -841,27 +1027,107 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
     }
 }
 
-/// After a change that is over: the typing mode of the key hook follows the text being typed, and the censors' previews are made.
+/// Mouse wheel while annotating: hover-aware discrete/smooth adjustments with modifier options.
+/// Hides all selection & center Move handles during any scroll (plain, Shift, Ctrl, Ctrl+Shift).
+pub(crate) fn annot_wheel(steps: f32, mods: crate::annot::model::WheelMods, at: Option<(f32, f32)>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let changed = state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return false };
+        let was_hidden = a.handles_hidden;
+        a.handles_hidden = true;
+        a.wheel_hide_pos = at;
+        let did = a.doc.adjust_wheel(steps, mods, at);
+        if did || !was_hidden {
+            cx.notify();
+        }
+        did
+    });
+    if changed {
+        annot_after(cx);
+    }
+}
+
+/// After a change that is over: the typing mode of the key hook follows the text being typed (showing the floating Win32 `EDIT`
+/// near the item for Vietnamese IME suggestions), and the censors'/blur patches are made.
 fn annot_after(cx: &mut App) {
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
-    let typing = state.update(cx, |s, cx| {
+    let typing_info = state.update(cx, |s, cx| {
         let sources = s.sources.clone();
         let a = s.annot.as_mut()?;
         if !a.gesture.active() {
             a.refresh_patches(&sources);
         }
         cx.notify();
-        Some(a.doc.editing.is_some())
+        Some(a.doc.editing.and_then(|id| {
+            a.doc.editing_box_info().map(|(txt, r)| (id, txt, (r.l.round() as i32, r.t.round() as i32, r.width().round() as i32, r.height().round() as i32)))
+        }))
     });
-    if let (Some(typing), Some(k)) = (typing, cx.try_global::<Session>().and_then(|s| s._keys.as_ref())) {
-        k.set_typing(typing);
+    if let (Some(info), Some(k)) = (typing_info, cx.try_global::<Session>().and_then(|s| s._keys.as_ref())) {
+        match info {
+            Some((id, txt, rect)) => k.set_typing_box(true, Some(id), &txt, Some(rect)),
+            None => k.set_typing_box(false, None, "", None),
+        }
     }
 }
 
 /// One key of the session, from the hook.
 fn annot_key(ev: input::KeyInput, cx: &mut App) {
     let typing = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.editing.is_some()));
+    if !typing && !ev.ctrl && ev.vk == 0x52 {
+        // Pressing R while already on Shape/Rect cycles Rect -> Ellipse -> Polygon -> Star.
+        let on_rect = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.tool == Tool::Rect));
+        if on_rect {
+            return annot_do(BarAction::CycleShapeKind(1), cx);
+        }
+    }
+    if !typing && !ev.ctrl && matches!(ev.vk, input::VK_SPACE | 0x41 | 0x45) {
+        let now = Instant::now();
+        let is_double = cx.try_global::<Session>().is_some_and(|s| {
+            s.last_tool_key.is_some_and(|(vk, t)| vk == ev.vk && now.duration_since(t) <= Duration::from_millis(400))
+        });
+        cx.update_global::<Session, _>(|s, _| {
+            s.last_tool_key = if is_double { None } else { Some((ev.vk, now)) };
+        });
+        let tool = match (ev.vk, is_double) {
+            (input::VK_SPACE, false) => Tool::Select,
+            (input::VK_SPACE, true) => Tool::Crop,
+            (0x41, false) => Tool::Line,
+            (0x41, true) => Tool::Arrow,
+            (0x45, false) => Tool::Picker,
+            (0x45, true) => {
+                if let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) {
+                    state.update(cx, |s, _| {
+                        if let Some(a) = s.annot.as_mut() {
+                            a.doc.copied_format = None;
+                        }
+                    });
+                }
+                Tool::FormatPainter
+            }
+            _ => unreachable!(),
+        };
+        return annot_command(Command::Tool(tool), cx);
+    }
     if let Some(cmd) = input::command(&ev, typing) {
+        if matches!(cmd, Command::ToggleBold | Command::ToggleItalic | Command::ToggleUnderline | Command::ToggleStrike) {
+            if let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) {
+                let sel_range = ev.sel_range;
+                state.update(cx, |s, cx| {
+                    if let Some(a) = s.annot.as_mut() {
+                        match cmd {
+                            Command::ToggleBold => a.doc.toggle_text_style_range(sel_range, |st| st.bold = !st.bold),
+                            Command::ToggleItalic => a.doc.toggle_text_style_range(sel_range, |st| st.italic = !st.italic),
+                            Command::ToggleUnderline => a.doc.toggle_text_style_range(sel_range, |st| st.underline = !st.underline),
+                            Command::ToggleStrike => a.doc.toggle_text_style_range(sel_range, |st| st.strike = !st.strike),
+                            _ => {}
+                        }
+                    }
+                    cx.notify();
+                });
+                annot_after(cx);
+            }
+            return;
+        }
         annot_command(cmd, cx);
     }
 }
@@ -895,10 +1161,13 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
             Command::Tool(t) => {
                 a.doc.finish_edit();
                 a.gesture.abort(&mut a.doc);
-                a.doc.tool = t;
+                a.doc.set_tool(t);
                 // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
                 if t != Tool::Select {
                     a.doc.selected = None;
+                }
+                if t == Tool::Cursor {
+                    a.doc.auto_place_captured_cursor();
                 }
             }
             Command::Undo => {
@@ -912,6 +1181,20 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
             Command::Delete => {
                 a.doc.delete_selected();
             }
+            Command::Duplicate => {
+                a.doc.duplicate_selected();
+            }
+            Command::Nudge(dx, dy) => {
+                a.doc.nudge_selected(dx, dy);
+            }
+            Command::ToggleBold => a.doc.toggle_text_style(|s| s.bold = !s.bold),
+            Command::ToggleItalic => a.doc.toggle_text_style(|s| s.italic = !s.italic),
+            Command::ToggleUnderline => a.doc.toggle_text_style(|s| s.underline = !s.underline),
+            Command::ToggleStrike => a.doc.toggle_text_style(|s| s.strike = !s.strike),
+            Command::AlignLeft => a.doc.set_text_align(crate::annot::model::TextAlign::Left),
+            Command::AlignCenter => a.doc.set_text_align(crate::annot::model::TextAlign::Center),
+            Command::AlignRight => a.doc.set_text_align(crate::annot::model::TextAlign::Right),
+            Command::SetFont(idx) => a.doc.set_font_index(idx),
             Command::Escape => {
                 // a drag in the air is dropped first, then the typing ends, then the selection goes, and only then the snip is cancelled
                 if a.gesture.active() {
@@ -922,6 +1205,9 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
             }
             Command::Type(t) => {
                 a.doc.type_text(&t);
+            }
+            Command::SetText(t) => {
+                a.doc.set_editing_text(&t);
             }
             Command::Backspace => {
                 a.doc.backspace();
@@ -938,6 +1224,20 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
         return cancel(cx);
     }
     annot_after(cx);
+}
+
+/// A toolbar option pill was scrolled: hide selection handles while adjusting, then apply `action`.
+pub(crate) fn annot_do_wheel(action: BarAction, cx: &mut App) {
+    if let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) {
+        state.update(cx, |s, cx| {
+            if let Some(a) = s.annot.as_mut() {
+                a.handles_hidden = true;
+                a.wheel_hide_pos = None;
+                cx.notify();
+            }
+        });
+    }
+    annot_do(action, cx);
 }
 
 /// A button of the annotation bar.
@@ -991,6 +1291,373 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
             });
             annot_after(cx);
         }
+        BarAction::CycleStrokeStyle(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.stroke_style.next() } else { a.doc.stroke_style.prev() };
+                    a.doc.set_stroke_style(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleArrowHead(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let sel_kind = a.doc.selected.and_then(|id| a.doc.item(id)).map(|i| &i.kind);
+                    let cur = match sel_kind {
+                        Some(crate::annot::model::Kind::Line { .. }) => a.doc.line_head,
+                        Some(crate::annot::model::Kind::Pencil { .. }) => a.doc.pen_head,
+                        Some(_) => a.doc.arrow_head,
+                        None => match a.doc.tool {
+                            Tool::Line => a.doc.line_head,
+                            Tool::Pencil => a.doc.pen_head,
+                            _ => a.doc.arrow_head,
+                        },
+                    };
+                    let next = if dir >= 0 { cur.next() } else { cur.prev() };
+                    a.doc.set_arrow_head(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::ToggleArrowTextAlign => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.toggle_arrow_text_align();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleFont(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.font.next() } else { a.doc.font.prev() };
+                    a.doc.set_font(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleRectRadius => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.cycle_rect_radius();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleShapeKind(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.shape_kind.next() } else { a.doc.shape_kind.prev() };
+                    a.doc.set_shape_kind(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepShapeSides(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_shape_sides(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleRectFill(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.cycle_rect_fill(dir);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleTextFrame(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.text_frame.next() } else { a.doc.text_frame.prev() };
+                    a.doc.set_text_frame(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepDashScale(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_dash_scale(dir);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepArrowScale(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_arrow_scale(dir);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepRectRadius(step) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_corner_radius(step);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleStepShape(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.step_shape.next() } else { a.doc.step_shape.prev() };
+                    a.doc.set_step_shape(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::ToggleStepSeq => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.set_step_seq(a.doc.step_seq.toggle());
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleFillStyle(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.fill_style.next() } else { a.doc.fill_style.prev() };
+                    a.doc.set_fill_style(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleColorTarget => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.cycle_color_target();
+                }
+                cx.notify();
+            });
+        }
+        BarAction::ToggleBox => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.toggle_selected_text_box();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::ToggleTail => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.toggle_selected_tail();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleBorderWidth => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.cycle_border_width();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepBorderWidth(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_border_width(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepPenSmooth(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_pen_smooth(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleBorderStyle(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.border_style.next() } else { a.doc.border_style.prev() };
+                    a.doc.set_border_style(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleArrowShape(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let sel_kind = a.doc.selected.and_then(|id| a.doc.item(id)).map(|i| &i.kind);
+                    let cur = match sel_kind {
+                        Some(crate::annot::model::Kind::Line { .. }) => a.doc.line_shape,
+                        Some(crate::annot::model::Kind::Pencil { .. }) => a.doc.pen_shape,
+                        Some(_) => a.doc.arrow_shape,
+                        None => match a.doc.tool {
+                            Tool::Line => a.doc.line_shape,
+                            Tool::Pencil => a.doc.pen_shape,
+                            _ => a.doc.arrow_shape,
+                        },
+                    };
+                    let next = if dir >= 0 { cur.next() } else { cur.prev() };
+                    a.doc.set_arrow_shape(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleCurveMode(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.curve_mode.next() } else { a.doc.curve_mode.prev() };
+                    a.doc.set_curve_mode(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleConnectHead(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.connect_head.next() } else { a.doc.connect_head.prev() };
+                    a.doc.set_connect_head(next);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::CycleConnectShape(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.connect_shape.next() } else { a.doc.connect_shape.prev() };
+                    a.doc.set_connect_shape(next);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::StepConnectWidth(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let step = if dir >= 0.0 { 1.0 } else { -1.0 } * a.doc.unit;
+                    a.doc.set_connect_width(a.doc.connect_width + step);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::StepConnectArrowScale(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let step = if dir >= 0.0 { 0.25 } else { -0.25 };
+                    a.doc.set_connect_arrow_scale(a.doc.connect_arrow_scale + step);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::StepConnectDashScale(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let step = if dir >= 0.0 { 0.25 } else { -0.25 };
+                    a.doc.set_connect_dash_scale(a.doc.connect_dash_scale + step);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::CycleConnectStyle(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.connect_style.next() } else { a.doc.connect_style.prev() };
+                    a.doc.set_connect_style(next);
+                }
+                cx.notify();
+            });
+        }
+        BarAction::StepShadowBlur(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_shadow_blur(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepShadowOpacity(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_shadow_opacity(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::StepCensorStrength(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.step_censor_strength(dir);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::AdjustOpacity(delta) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.adjust_opacity(delta);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CycleCursorStyle(dir) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    let next = if dir >= 0 { a.doc.cursor_style.next() } else { a.doc.cursor_style.prev() };
+                    a.doc.set_cursor_style(next);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::ToggleShadow => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.toggle_shadow();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+    }
+}
+
+fn doc_connect_cfg(a: &Annot) -> crate::annot::raster::ConnectConfig {
+    crate::annot::raster::ConnectConfig {
+        width: a.doc.connect_width,
+        ends: a.doc.connect_head,
+        shape: a.doc.connect_shape,
+        arrow_scale: a.doc.connect_arrow_scale,
+        style: a.doc.connect_style,
+        dash_scale: a.doc.connect_dash_scale,
     }
 }
 
@@ -1001,16 +1668,16 @@ fn finish_annot(how: Finish, cx: &mut App) {
         let a = s.annot.as_mut()?;
         a.doc.finish_edit();
         a.gesture.abort(&mut a.doc);
-        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps))
+        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps, doc_connect_cfg(a)))
     });
-    let Some((region, items, connect_steps)) = taken else { return };
+    let Some((region, items, connect_steps, cfg)) = taken else { return };
     let (autosave, save_as) = match how {
         Finish::Default => (None, false),
         Finish::CopyOnly => (Some(false), false),
         Finish::Save => (Some(true), false),
         Finish::SaveAs => (Some(false), true),
     };
-    take_items(region, items, connect_steps, autosave, save_as, cx);
+    take_items_connect(region, items, connect_steps, cfg, autosave, save_as, cx);
 }
 
 /// Pins the annotated region as a borderless always-on-top window on the desktop.
@@ -1020,9 +1687,9 @@ fn pin_annot(cx: &mut App) {
         let a = s.annot.as_mut()?;
         a.doc.finish_edit();
         a.gesture.abort(&mut a.doc);
-        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps))
+        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps, doc_connect_cfg(a)))
     });
-    let Some((region, items, connect_steps)) = taken else { return };
+    let Some((region, items, connect_steps, cfg)) = taken else { return };
     let Some(session) = close_session(cx) else { return };
     let (sources, monitors) = {
         let st = session.state.read(cx);
@@ -1033,7 +1700,7 @@ fn pin_annot(cx: &mut App) {
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("hypersnip-pin".into()).spawn(move || {
-        let frame = finish::crop_annotated(&sources, region, &items, connect_steps);
+        let frame = finish::crop_annotated_connect(&sources, region, &items, connect_steps, cfg);
         drop(sources);
         let _ = tx.send(frame);
     });
@@ -1156,6 +1823,19 @@ fn take(region: Rect, cx: &mut App) {
 /// copies only, Ctrl+S saves too; Enter leaves it to the setting). When `save_as` is true, opens the native Save As dialog so the user
 /// can pick any folder on the fly without changing the default save directory.
 fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Option<bool>, save_as: bool, cx: &mut App) {
+    take_items_connect(region, items, connect_steps, crate::annot::raster::ConnectConfig::default(), autosave, save_as, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_items_connect(
+    region: Rect,
+    items: Vec<Item>,
+    connect_steps: bool,
+    cfg: crate::annot::raster::ConnectConfig,
+    autosave: Option<bool>,
+    save_as: bool,
+    cx: &mut App,
+) {
     let Some(session) = close_session(cx) else { return };
     let (sources, monitors) = {
         let st = session.state.read(cx);
@@ -1175,13 +1855,13 @@ fn take_items(region: Rect, items: Vec<Item>, connect_steps: bool, autosave: Opt
         let ocr_frame = if auto_ocr {
             let parts: Vec<crate::snip::frame::Part<'_>> = sources.iter().map(Source::part).collect();
             crate::snip::frame::crop_parts(&parts, region).map(|mut frame| {
-                let _ = crate::annot::raster::render(&mut frame, (region.left, region.top), &items, connect_steps);
+                let _ = crate::annot::raster::render_with_connect(&mut frame, (region.left, region.top), &items, connect_steps, cfg);
                 std::sync::Arc::new(frame)
             })
         } else {
             None
         };
-        let mut made = finish::run(&sources, region, &items, connect_steps, &settings, &out);
+        let mut made = finish::run_connect(&sources, region, &items, connect_steps, cfg, &settings, &out);
         // (the pictures go with this thread: the memory is back before the notice has been read)
         drop(sources);
         let mut picked_dir = None;
@@ -1419,9 +2099,9 @@ fn run_ocr_annot(cx: &mut App) {
         let a = s.annot.as_mut()?;
         a.doc.finish_edit();
         a.gesture.abort(&mut a.doc);
-        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps))
+        Some((a.doc.sel, a.doc.items.clone(), a.doc.connect_steps, doc_connect_cfg(a)))
     });
-    let Some((region, items, connect_steps)) = taken else { return };
+    let Some((region, items, connect_steps, cfg)) = taken else { return };
     let Some(session) = close_session(cx) else { return };
     let sources = session.state.read(cx).sources.clone();
     drop(session);
@@ -1431,7 +2111,7 @@ fn run_ocr_annot(cx: &mut App) {
     let spawned = std::thread::Builder::new().name("hypersnip-ocr-crop".into()).spawn(move || {
         let parts: Vec<crate::snip::frame::Part<'_>> = sources.iter().map(Source::part).collect();
         let cropped = crate::snip::frame::crop_parts(&parts, region).map(|mut frame| {
-            if !crate::annot::raster::render(&mut frame, (region.left, region.top), &items, connect_steps) {
+            if !crate::annot::raster::render_with_connect(&mut frame, (region.left, region.top), &items, connect_steps, cfg) {
                 log::warn!("snip: annotations could not be drawn before OCR");
             }
             std::sync::Arc::new(frame)
@@ -1487,15 +2167,26 @@ pub(crate) fn ocr_closed(view: EntityId, cx: &mut App) {
     ended(cx);
 }
 
+/// Formats a picked RGB colour as uppercase `#RRGGBB` for clipboard copy.
+fn color_hex(c: crate::annot::model::Color) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
 #[cfg(test)]
 mod tests {
     // (explicit names: a glob would bring in the toolkit's `test` attribute)
-    use super::{WindowBackgroundAppearance, hidden_popup};
+    use super::{WindowBackgroundAppearance, color_hex, hidden_popup};
 
     #[test]
     fn the_overlay_windows_are_made_hidden_and_never_take_the_focus() {
         let o = hidden_popup(1.0, 2.0, 300.0, 200.0, None, WindowBackgroundAppearance::Opaque);
         assert!(!o.show && !o.focus, "shown by `place` once placed, never focused");
         assert!(o.titlebar.is_none() && !o.is_movable && !o.is_resizable && !o.is_minimizable);
+    }
+
+    #[test]
+    fn color_hex_formats_uppercase_rrggbb() {
+        assert_eq!(color_hex(crate::annot::model::Color(0x0A, 0xFF, 0x3C)), "#0AFF3C");
+        assert_eq!(color_hex(crate::annot::model::Color(0, 0, 0)), "#000000");
     }
 }

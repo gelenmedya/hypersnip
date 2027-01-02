@@ -16,7 +16,7 @@ pub const TOOLBAR_H: f32 = 52.0;
 /// the line 1 with 4 on each side,
 /// 7 at the end; the track 1 + 3 inside its border on each side, 2 between the modes, and each mode 12 + 16 (icon) + 7 + 12 around its
 /// label and its own border of 1 on each side (left out, the bar came out 6 px narrow and the close button was cut at the edge).
-pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 7.0 + 9.0 + 4.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
+pub const TOOLBAR_FIXED: f32 = 10.0 + 24.0 + 6.0 * 8.0 + 9.0 + 5.0 * 36.0 + 52.0 + 7.0 + (2.0 * 4.0 + 2.0 * 2.0) + 3.0 * (12.0 + 16.0 + 7.0 + 12.0 + 2.0);
 
 /// The toolbar's width for labels that are `labels` logical px wide together (measured in the toolbar's font).
 pub fn toolbar_width(labels: f32) -> f32 {
@@ -25,14 +25,17 @@ pub fn toolbar_width(labels: f32) -> f32 {
 /// The gap between the top of the monitor and the toolbar, logical px.
 pub const TOOLBAR_TOP: f32 = 20.0;
 
-/// The annotation bar's size, logical px (two rows), and its gap to the snip. Its width is that of its widest row, the second with a
-/// picked colour: 8 on each side; ten swatches of 24 with 1 between them (249); three sizes of 32 with 2 between (100); undo, redo,
-/// copy, save, save as, pin, OCR and close (8 of 32, 8 gaps of 2 and a line of 9: 281); two lines of 9; four gaps of 6 between the
-/// groups. 688 in all, 690 with a pixel of room on each side. (The first row is narrower: 13 tools, 553 with the censor's choices.)
-/// It was 740, and 60 to 80 px stood empty at the right of both rows.
-pub const ANNOT_BAR_W: f32 = 690.0;
-pub const ANNOT_BAR_H: f32 = 88.0;
-pub const ANNOT_BAR_GAP: f32 = 12.0;
+/// Compact annotation bar baseline size (logical px, two rows) and its gap to the snip.
+/// Row 1/2 pack snugly around `COL1_W = 306.0` (11 tools x 26px + 2px gaps), resizing dynamically when adv/picked colors appear.
+pub const ANNOT_BAR_W: f32 = 590.0;
+pub const ANNOT_BAR_H: f32 = 72.0;
+pub const ANNOT_BAR_GAP: f32 = 10.0;
+
+/// Computes a snug logical width for the annotation bar so there is no dead void beside options or picked swatches.
+pub fn annot_bar_width(extra_w: f32, picked_count: usize) -> f32 {
+    let picked_w = if picked_count > 0 { 6.0 + picked_count.min(4) as f32 * 24.0 } else { 0.0 };
+    (590.0 + extra_w.max(0.0) + picked_w).clamp(590.0, 920.0)
+}
 
 /// The notice's size, logical px (wide enough for Metni kopyala and Save beside the words).
 pub const NOTICE_W: f32 = 440.0;
@@ -69,14 +72,17 @@ pub fn notice_rect(m: &Monitor, work: &Rect) -> Rect {
     centred(&area, y, NOTICE_W, NOTICE_H, s)
 }
 
-/// The annotation bar: centred under the snip's rectangle, above it when there is no room below, inside its bottom when there is none
-/// above either (a snip of the whole screen). Always on the monitor `m` (the one under the middle of the snip).
-pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
+/// The annotation bar at explicit logical width `bar_w`: centred under the snip's rectangle, above when no room below,
+/// else inside its bottom. Always clamped inside monitor `m`.
+pub fn annot_bar_rect_sized(sel: &Rect, m: &Monitor, bar_w: f32) -> Rect {
     let s = scale_of(m);
-    let (w, h, gap) = ((ANNOT_BAR_W * s).round() as i32, (ANNOT_BAR_H * s).round() as i32, (ANNOT_BAR_GAP * s).round() as i32);
+    let w = (bar_w.max(528.0) * s).round() as i32;
+    let base_w = (ANNOT_BAR_W * s).round() as i32;
+    let (h, gap) = ((ANNOT_BAR_H * s).round() as i32, (ANNOT_BAR_GAP * s).round() as i32);
     let w = w.min(m.rect.width());
     let mid = (sel.left + sel.right) / 2;
-    let left = (mid - w / 2).clamp(m.rect.left, (m.rect.right - w).max(m.rect.left));
+    // Anchor left edge using fixed ANNOT_BAR_W so opening Adv only expands rightward without shifting tool icons.
+    let left = (mid - base_w / 2).clamp(m.rect.left, (m.rect.right - w).max(m.rect.left));
     let below = sel.bottom + gap;
     let above = sel.top - gap - h;
     let top = if below + h <= m.rect.bottom {
@@ -87,6 +93,12 @@ pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
         (sel.bottom - gap - h).clamp(m.rect.top, (m.rect.bottom - h).max(m.rect.top))
     };
     Rect::new(left, top, left + w, top + h)
+}
+
+/// The annotation bar: centred under the snip's rectangle, above it when there is no room below, inside its bottom when there is none
+/// above either (a snip of the whole screen). Always on the monitor `m` (the one under the middle of the snip).
+pub fn annot_bar_rect(sel: &Rect, m: &Monitor) -> Rect {
+    annot_bar_rect_sized(sel, m, ANNOT_BAR_W)
 }
 
 /// The GIF recording's panel (logical px) and its place: beside the region like the annotation bar (below it, above it, else inside its
@@ -131,6 +143,12 @@ pub fn clip_to(hole: LRect, w: f32, h: f32) -> Option<LRect> {
     let (l, t) = (hole.0.max(0.0), hole.1.max(0.0));
     let (r, b) = ((hole.0 + hole.2).min(w), (hole.1 + hole.3).min(h));
     (r > l && b > t).then_some((l, t, r - l, b - t))
+}
+
+/// Whether the overlay dims the area outside the hole: only while annotating, actively dragging a region, or in Window/Screen mode.
+/// Hovering a sub-region or window in Region mode leaves the full screen bright until the user starts dragging or picks a region.
+pub fn should_dim(mode: crate::snip::model::Mode, dragging: bool, annotating: bool) -> bool {
+    annotating || dragging || mode != crate::snip::model::Mode::Region
 }
 
 /// The dimmed parts of a window of `w` by `h` logical px with the clear `hole` in it: the whole window when there is no hole (or it is
@@ -569,23 +587,43 @@ mod tests {
         let w = ANNOT_BAR_W as i32;
         let h = ANNOT_BAR_H as i32;
         // room below: under it, centred on it
+        let gap = ANNOT_BAR_GAP as i32;
         let r = annot_bar_rect(&Rect::new(800, 200, 1000, 400), &m);
-        assert_eq!((r.left, r.top), (900 - w / 2, 412));
+        assert_eq!((r.left, r.top), (900 - w / 2, 400 + gap));
         assert_eq!((r.width(), r.height()), (w, h));
+        // Expanding the bar for Adv options keeps left edge anchored so tool icons never jump under the cursor.
+        let r_wide = annot_bar_rect_sized(&Rect::new(800, 200, 1000, 400), &m, 720.0);
+        assert_eq!(r_wide.left, r.left, "left edge stays fixed when expanding");
         // a snip at the left edge: the bar is kept on the monitor
         assert_eq!(annot_bar_rect(&Rect::new(0, 200, 100, 300), &m).left, 0);
         assert_eq!(annot_bar_rect(&Rect::new(1820, 200, 1920, 300), &m).right, 1920);
         // no room below: above
         let r = annot_bar_rect(&Rect::new(800, 600, 1000, 1070), &m);
-        assert_eq!(r.top, 600 - 12 - h);
+        assert_eq!(r.top, 600 - gap - h);
         // the whole screen: inside, at the bottom
         let r = annot_bar_rect(&Rect::new(0, 0, 1920, 1080), &m);
-        assert_eq!(r.bottom, 1080 - 12);
+        assert_eq!(r.bottom, 1080 - gap);
         // on a 150 % monitor with a negative origin the sizes are device pixels
         let m2 = Monitor { rect: Rect::new(-2880, 0, 0, 1620), scale: 1.5 };
         let r = annot_bar_rect(&Rect::new(-2000, 100, -1800, 300), &m2);
         assert_eq!(r.width(), (ANNOT_BAR_W * 1.5) as i32);
-        assert_eq!(r.top, 300 + 18);
+        assert_eq!(r.top, 300 + (ANNOT_BAR_GAP * 1.5).round() as i32);
         assert!(r.left >= -2880 && r.right <= 0);
+    }
+
+    #[test]
+    fn region_hover_does_not_dim_until_dragging_or_annotating() {
+        use crate::snip::model::Mode;
+        assert!(!should_dim(Mode::Region, false, false));
+        assert!(should_dim(Mode::Region, true, false));
+        assert!(should_dim(Mode::Region, false, true));
+        assert!(should_dim(Mode::Region, true, true));
+        for mode in [Mode::Window, Mode::Screen] {
+            for dragging in [false, true] {
+                for annotating in [false, true] {
+                    assert!(should_dim(mode, dragging, annotating), "{mode:?} drag={dragging} annot={annotating}");
+                }
+            }
+        }
     }
 }

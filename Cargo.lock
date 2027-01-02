@@ -3244,6 +3244,7 @@ dependencies = [
  "futures",
  "gif",
  "gpui-kit",
+ "gpui_platform_windows",
  "image",
  "log",
  "raw-window-handle",

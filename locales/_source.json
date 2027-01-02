@@ -108,6 +108,12 @@
   "en": "Spotlight"
  },
  {
+  "id": "9f192d1c",
+  "key": "Cursor stamp",
+  "tr": "Cursor stamp",
+  "en": "Cursor stamp"
+ },
+ {
   "id": "1909c537",
   "key": "Crop",
   "tr": "Crop",
@@ -118,6 +124,12 @@
   "key": "Pick a colour",
   "tr": "Pick a colour",
   "en": "Pick a colour"
+ },
+ {
+  "id": "4cd87ccd",
+  "key": "Format painter",
+  "tr": "Format painter",
+  "en": "Format painter"
  },
  {
   "id": "30e24f85",

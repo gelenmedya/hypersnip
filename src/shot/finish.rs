@@ -168,14 +168,139 @@ impl ClipApi for NullClipboard {
     fn close(&mut self) {}
 }
 
-/// Crops `region` from `sources` and rasterises `items` onto it (used by Pin to open a floating window).
-pub fn crop_annotated(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool) -> Option<crate::snip::frame::Frame> {
+/// Crops `region` from `sources` and rasterises `items` onto it with full connector styling (used by Pin).
+pub fn crop_annotated_connect(
+    sources: &[Source],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    cfg: crate::annot::raster::ConnectConfig,
+) -> Option<crate::snip::frame::Frame> {
     let parts: Vec<Part<'_>> = sources.iter().map(Source::part).collect();
     let mut frame = crop_parts(&parts, region)?;
-    if !crate::annot::raster::render(&mut frame, (region.left, region.top), items, connect_steps) {
+    if !crate::annot::raster::render_with_connect(&mut frame, (region.left, region.top), items, connect_steps, cfg) {
         log::warn!("snip: the annotations could not be drawn; pinning without them");
     }
     Some(frame)
+}
+
+/// Crops `region` from `sources` and rasterises `items` onto it with styled step connectors (used by Pin).
+pub fn crop_annotated_styled(
+    sources: &[Source],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    connect_head: crate::annot::model::ArrowEnds,
+    connect_style: crate::annot::model::StrokeStyle,
+) -> Option<crate::snip::frame::Frame> {
+    crop_annotated_connect(sources, region, items, connect_steps, crate::annot::raster::ConnectConfig { ends: connect_head, style: connect_style, ..Default::default() })
+}
+
+/// The real thing, for a thread of its own with full connector styling.
+pub fn run_connect(
+    sources: &[Source],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    cfg: crate::annot::raster::ConnectConfig,
+    settings: &Settings,
+    out: &Output,
+) -> Made {
+    let parts: Vec<Part<'_>> = sources.iter().map(Source::part).collect();
+    let dir = if settings.autosave { settings.save_folder() } else { None };
+    let now = crate::snip::save::local_time();
+    #[cfg(debug_assertions)]
+    if crate::testhook::no_clipboard() {
+        let made = process_items_connect(&parts, region, items, connect_steps, cfg, dir.as_deref(), &mut NullClipboard, &now, out);
+        if let (Some(path), Some(f)) = (std::env::var_os("HYPERSNIP_TEST_OUT"), &made.file) {
+            let _ = std::fs::write(path, &*f.bytes);
+        }
+        return made;
+    }
+    match SystemClipboard::new() {
+        Ok(mut clip) => process_items_connect(&parts, region, items, connect_steps, cfg, dir.as_deref(), &mut clip, &now, out),
+        Err(e) => process_items_connect(&parts, region, items, connect_steps, cfg, dir.as_deref(), &mut NoClipboard(e), &now, out),
+    }
+}
+
+/// The real thing, for a thread of its own with styled step connectors.
+pub fn run_styled(
+    sources: &[Source],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    connect_head: crate::annot::model::ArrowEnds,
+    connect_style: crate::annot::model::StrokeStyle,
+    settings: &Settings,
+    out: &Output,
+) -> Made {
+    run_connect(sources, region, items, connect_steps, crate::annot::raster::ConnectConfig { ends: connect_head, style: connect_style, ..Default::default() }, settings, out)
+}
+
+/// The steps with full `ConnectConfig` step connector styling.
+#[allow(clippy::too_many_arguments)]
+pub fn process_items_connect(
+    parts: &[Part<'_>],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    cfg: crate::annot::raster::ConnectConfig,
+    save_dir: Option<&Path>,
+    clip: &mut dyn ClipApi,
+    now: &LocalTime,
+    out: &Output,
+) -> Made {
+    let Some(mut frame) = crop_parts(parts, region) else {
+        return Made { outcome: Outcome { size: None, copied: Err("the region could not be cut".into()), saved: None, has_png: false }, file: None, kept: None };
+    };
+    if !crate::annot::raster::render_with_connect(&mut frame, (region.left, region.top), items, connect_steps, cfg) {
+        log::warn!("snip: the annotations could not be drawn; the picture goes without them");
+    }
+    let size = (frame.width, frame.height);
+    let formats = out.copy_file.is_none().then(|| Formats::of(&frame));
+    let bytes = match (&formats, out.format) {
+        (Some(f), Format::Png) => f.png.clone(),
+        (_, format) => file_bytes(&frame, format, out.quality),
+    };
+    let ext = out.format.extension();
+    let file = (!bytes.is_empty()).then(|| FileBytes { bytes: Arc::new(bytes), ext, name: file_name(&out.stem, ext, now) });
+    drop(frame);
+    let mut kept = None;
+    let copied = match (&formats, &file, &out.copy_file) {
+        (Some(f), _, _) => write(clip, f),
+        (None, Some(f), Some(dir)) => kept::keep(dir, &f.bytes, &f.name).map_err(|e| format!("{}: {e}", dir.display())).and_then(|k| {
+            let path = &kept.insert(k).1;
+            copy_file(clip, path).map(|()| Written::All)
+        }),
+        _ => Err("the picture could not be encoded".to_string()),
+    };
+    let saved = match (save_dir, &file) {
+        (Some(dir), Some(f)) => Some(save_file(dir, &f.bytes, &out.stem, f.ext, now).map_err(|e| e.to_string())),
+        _ => None,
+    };
+    Made { outcome: Outcome { size: Some(size), copied, saved, has_png: file.is_some() }, file, kept }
+}
+
+/// The steps with custom step connector arrow head and stroke style.
+#[allow(clippy::too_many_arguments)]
+pub fn process_items_styled(
+    parts: &[Part<'_>],
+    region: Rect,
+    items: &[Item],
+    connect_steps: bool,
+    connect_head: crate::annot::model::ArrowEnds,
+    connect_style: crate::annot::model::StrokeStyle,
+    save_dir: Option<&Path>,
+    clip: &mut dyn ClipApi,
+    now: &LocalTime,
+    out: &Output,
+) -> Made {
+    process_items_connect(parts, region, items, connect_steps, crate::annot::raster::ConnectConfig { ends: connect_head, style: connect_style, ..Default::default() }, save_dir, clip, now, out)
+}
+
+/// Crops `region` from `sources` and rasterises `items` onto it (used by Pin to open a floating window).
+pub fn crop_annotated(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool) -> Option<crate::snip::frame::Frame> {
+    crop_annotated_connect(sources, region, items, connect_steps, crate::annot::raster::ConnectConfig::default())
 }
 
 /// The real thing, for a thread of its own: the clipboard, the folder and the clock are the system's.
@@ -295,7 +420,7 @@ mod tests {
         let region = Rect::new(-90, 10, -30, 60);
         let mut d = Doc::new(region, Rect::new(-100, 0, 0, 80), 1.0, Color(255, 0, 0));
         d.tool = Tool::Rect;
-        let mut it = d.new_item(Kind::Rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
+        let mut it = d.new_item(Kind::Rect { r: FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }, shape: crate::annot::model::ShapeKind::Rect, sides: 4, radius: 0.0, style: crate::annot::model::StrokeStyle::Solid, dash_scale: 1.0, fill: None });
         it.width = 4.0;
         let mut clip = Fake::default();
         let made = process_items(&[part], region, &[it], false, None, &mut clip, &NOW, &out());

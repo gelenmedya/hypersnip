@@ -26,6 +26,7 @@
 pub mod capture;
 pub mod clip;
 pub mod copy;
+pub mod cursors;
 pub mod encode;
 pub mod frame;
 pub mod geom;
