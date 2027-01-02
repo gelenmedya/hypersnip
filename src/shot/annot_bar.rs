@@ -9,9 +9,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::State;
-use super::annotate::hsla_of;
+use super::annotate::{Options, box_choice_picture, hsla_of, look_picture, shape_icon};
 use super::bar::{self, Colors, PopupGlass};
-use crate::annot::model::{CensorMode, Color, STANDARD, Tool};
+use crate::annot::boxed::{BoxChoice, BoxLook};
+use crate::annot::line::{Choice, Look, LabelChoice};
+use crate::annot::model::{CensorMode, Color, Layer, PieceChoice, STANDARD, Tool};
+use crate::annot::shapes::Entry;
 use crate::text;
 
 /// What a button of the bar does.
@@ -22,6 +25,36 @@ pub enum BarAction {
     Size(usize),
     Censor(CensorMode),
     ToggleConnectSteps,
+    ToggleBackground,
+    /// A button of the style strip (drawn by the overlay, beside the text).
+    Style(crate::annot::markup::Button),
+    /// Opens or closes the line options (drawn by the overlay, beside the bar).
+    LineOptions,
+    Line(Choice),
+    /// A choice of the strip at a line's text (drawn by the overlay).
+    Label(LabelChoice),
+    /// Opens or closes the strip's card of font and size.
+    LabelCard,
+    /// The Shapes tool's button: picks the tool, and opens or closes the picker.
+    Picker,
+    /// A shape was chosen in the picker.
+    Shape(&'static Entry),
+    /// The same for the rectangle options.
+    BoxOptions,
+    Box(BoxChoice),
+    Layer(Layer),
+    Cut,
+    CopyPiece,
+    Paste,
+    /// A button of the strip at a piece (drawn by the overlay).
+    Piece(PieceChoice),
+    /// Crop mode for the selected piece, on or off (a button of the same strip).
+    CropPiece,
+    /// Opens or closes the buffer's panel (drawn by the overlay, beside the bar), and what is done in it.
+    Buffer,
+    SaveToBuffer,
+    BufferInsert(u64),
+    BufferRemove(u64),
     Undo,
     Redo,
     Copy,
@@ -35,15 +68,21 @@ pub enum BarAction {
 fn tool_icon(t: Tool) -> IconName {
     match t {
         Tool::Select => IconName::MousePointer2,
+        Tool::Area => IconName::SquareDashed,
         Tool::Arrow => IconName::ArrowUpRight,
         Tool::Line => IconName::Minus,
         Tool::Rect => IconName::Square,
         Tool::Ellipse => IconName::Circle,
+        // (not used: its button shows the armed shape instead)
+        Tool::Shape => IconName::Triangle,
         Tool::Text => IconName::Type,
         Tool::Pencil => IconName::Pencil,
         Tool::Marker => IconName::Highlighter,
         Tool::Number => IconName::Hash,
         Tool::Censor => IconName::EyeOff,
+        Tool::Eraser => IconName::Eraser,
+        Tool::Fill => IconName::PaintRoller,
+        Tool::Lens => IconName::ZoomIn,
         Tool::Spotlight => IconName::Lightbulb,
         Tool::Crop => IconName::Crop,
         Tool::Picker => IconName::Pipette,
@@ -109,6 +148,71 @@ fn icon_button(id: impl Into<ElementId>, icon: IconName, tip: SharedString, on: 
         .when(enabled, |d| d.on_click(cx.listener(move |_, _, _, cx| cx.defer(move |cx| super::annot_do(action, cx)))))
 }
 
+/// The Shapes tool's button: the shape the next drag will draw.
+fn shape_tool_button(entry: &'static Entry, on: bool, c: &Colors, cx: &mut Context<AnnotBarView>) -> impl IntoElement {
+    let (accent, on_accent, hover, pressed) = (c.accent, c.on_accent, c.hover, c.pressed);
+    let tip: SharedString = format!("{}: {} ({})", text::tool_name(Tool::Shape), text::shape_name(entry.id), Tool::Shape.letter()).into();
+    h_flex()
+        .id("annot-shape-tool")
+        .size(px(32.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .when(on, move |d| d.bg(accent))
+        .when(!on, move |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        .child(shape_icon(entry, 22, if on { on_accent } else { c.text }))
+        .on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| super::annot_do(BarAction::Picker, cx))))
+}
+
+/// The button of the line options: the line as it is chosen now.
+fn line_button(look: Look, open: bool, c: &Colors, cx: &mut Context<AnnotBarView>) -> impl IntoElement {
+    let (accent, hover, pressed) = (c.accent, c.hover, c.pressed);
+    h_flex()
+        .id("annot-line-options")
+        .w(px(58.))
+        .h(px(32.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if open { accent } else { hsla(0., 0., 0., 0.) })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(text::line_options()).build(w, cx))
+        .child(look_picture(look, c.text))
+        .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+        .on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| super::annot_do(BarAction::LineOptions, cx))))
+}
+
+/// The button of the rectangle options: a rectangle as it is chosen now.
+fn box_button(look: BoxLook, color: Color, open: bool, tip: &'static str, c: &Colors, cx: &mut Context<AnnotBarView>) -> impl IntoElement {
+    let (accent, hover, pressed) = (c.accent, c.hover, c.pressed);
+    h_flex()
+        .id("annot-box-options")
+        .w(px(58.))
+        .h(px(32.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if open { accent } else { hsla(0., 0., 0., 0.) })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        .child(box_choice_picture(BoxLook { opacity: 100, ..look }, color))
+        .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+        .on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| super::annot_do(BarAction::BoxOptions, cx))))
+}
+
 /// A round colour swatch.
 fn swatch(id: impl Into<ElementId>, color: Hsla, rgb: Color, active: bool, tip: SharedString, c: &Colors, cx: &mut Context<AnnotBarView>) -> impl IntoElement {
     let (accent, line) = (c.accent, c.separator);
@@ -137,11 +241,21 @@ impl Render for AnnotBarView {
         let (look, surface) = bar::look_of(cx);
         let c = Colors::of(&look);
         let fill = self.popup.fill(&look, surface);
-        let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo) = {
+        let background = self.state.read(cx).annot.as_ref().and_then(|a| a.doc.background_shown());
+        let line = self.state.read(cx).annot.as_ref().and_then(|a| Some((a.doc.line_look()?, a.panel == Some(Options::Line))));
+        let boxes = self.state.read(cx).annot.as_ref().and_then(|a| {
+            let color = a.doc.selected.and_then(|id| a.doc.item(id)).map_or(a.doc.color, |i| i.color);
+            Some((a.doc.box_look()?, color, a.panel == Some(Options::Box), a.doc.corners_offered()))
+        });
+        let buffering = self.state.read(cx).annot.as_ref().is_some_and(|a| a.panel == Some(Options::Buffer));
+        let (tool, color, custom, size, censor_mode, connect_steps, can_undo, can_redo, can_take, can_paste) = {
             let st = self.state.read(cx);
             match st.annot.as_ref() {
-                Some(a) => (a.doc.tool, a.doc.color, a.doc.custom, a.doc.size, a.doc.censor, a.doc.connect_steps, a.doc.can_undo(), a.doc.can_redo()),
-                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, false, false, false),
+                Some(a) => {
+                    let d = &a.doc;
+                    (d.tool, d.color, d.custom, d.size, d.censor, d.connect_steps, d.can_undo(), d.can_redo(), d.area.is_some() || d.selected_piece().is_some(), d.clip.is_some())
+                }
+                None => (Tool::Select, STANDARD[0], None, 1, CensorMode::Pixelate, false, false, false, false, false),
             }
         };
         let accent_rgb = {
@@ -150,8 +264,13 @@ impl Render for AnnotBarView {
         };
 
         let mut tools = h_flex().gap(px(2.)).items_center();
+        let shape = self.state.read(cx).annot.as_ref().map_or_else(crate::annot::shapes::first_entry, |a| a.doc.shape);
         for (i, t) in Tool::ALL.into_iter().enumerate() {
-            tools = tools.child(icon_button(("annot-tool", i), tool_icon(t), text::tool_tip(t).into(), t == tool, true, &c, BarAction::Tool(t), cx));
+            tools = if t == Tool::Shape {
+                tools.child(shape_tool_button(shape, t == tool, &c, cx))
+            } else {
+                tools.child(icon_button(("annot-tool", i), tool_icon(t), text::tool_tip(t).into(), t == tool, true, &c, BarAction::Tool(t), cx))
+            };
         }
         if tool == Tool::Censor {
             tools = tools.child(sep(&c));
@@ -161,6 +280,27 @@ impl Render for AnnotBarView {
         }
         if tool == Tool::Number {
             tools = tools.child(sep(&c)).child(icon_button("annot-connect-steps", IconName::ArrowUpRight, text::number_connect_tip().into(), connect_steps, true, &c, BarAction::ToggleConnectSteps, cx));
+        }
+
+        if let Some((look, open)) = line {
+            tools = tools.child(sep(&c)).child(line_button(look, open, &c, cx));
+        }
+
+        if let Some((look, color, open, rectangle)) = boxes {
+            let tip = if rectangle { text::box_options() } else { text::shape_options() };
+            tools = tools.child(sep(&c)).child(box_button(look, color, open, tip, &c, cx));
+        }
+
+        if let Some(on) = background {
+            tools = tools.child(sep(&c)).child(icon_button("annot-background", IconName::RectangleHorizontal, text::background_tip().into(), on, true, &c, BarAction::ToggleBackground, cx));
+        }
+
+        if tool == Tool::Area {
+            tools = tools
+                .child(sep(&c))
+                .child(icon_button("annot-cut", IconName::Scissors, text::cut_tip().into(), false, can_take, &c, BarAction::Cut, cx))
+                .child(icon_button("annot-copy-piece", IconName::ClipboardCopy, text::copy_piece_tip().into(), false, can_take, &c, BarAction::CopyPiece, cx))
+                .child(icon_button("annot-paste", IconName::ClipboardPaste, text::paste_tip().into(), false, can_paste, &c, BarAction::Paste, cx));
         }
 
         let mut colours = h_flex().gap(px(1.)).items_center();
@@ -199,6 +339,9 @@ impl Render for AnnotBarView {
             .items_center()
             .child(icon_button("annot-undo", IconName::Undo2, text::undo().into(), false, can_undo, &c, BarAction::Undo, cx))
             .child(icon_button("annot-redo", IconName::Redo2, text::redo().into(), false, can_redo, &c, BarAction::Redo, cx))
+            .child(sep(&c))
+            .child(icon_button("annot-keep", IconName::ImageDown, text::save_to_buffer_tip().into(), false, true, &c, BarAction::SaveToBuffer, cx))
+            .child(icon_button("annot-buffer", IconName::Images, text::buffer_tip().into(), buffering, true, &c, BarAction::Buffer, cx))
             .child(sep(&c))
             .child(icon_button("annot-copy", IconName::Copy, text::copy().into(), false, true, &c, BarAction::Copy, cx))
             .child(icon_button("annot-save", IconName::Save, text::save_tip().into(), false, true, &c, BarAction::Save, cx))

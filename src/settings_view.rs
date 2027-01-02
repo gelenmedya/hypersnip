@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,6 +19,7 @@ use crate::glass::{Glass, Poll};
 use crate::hotkey::{self, Hotkey};
 use crate::look::{self, Look};
 use crate::settings::{self, AfterSnip, Format, Settings};
+use crate::snip::pattern;
 use crate::text;
 use crate::win::{autostart, hotkey_host};
 
@@ -64,6 +67,11 @@ pub fn open(cx: &mut App) {
 
 pub struct SettingsView {
     folder: Entity<InputState>,
+    pattern: Entity<InputState>,
+    /// The running number the next snip gets, for the preview (read off the interface thread).
+    number: u32,
+    /// `Pictures\Screenshots`, for the preview of an empty save folder (the shell is asked off the interface thread).
+    pictures: Option<std::path::PathBuf>,
     /// The hotkey field is waiting for the shortcut.
     capturing: bool,
     focus: FocusHandle,
@@ -87,7 +95,26 @@ impl SettingsView {
         let current = cx.global::<Settings>().clone();
         let folder = cx.new(|cx| InputState::new(window, cx).placeholder(r"Pictures\Screenshots"));
         folder.update(cx, |s, cx| s.set_value(current.save_dir.clone(), window, cx));
+        let pattern = cx.new(|cx| InputState::new(window, cx).placeholder(settings::DEFAULT_SUB_FOLDER));
+        pattern.update(cx, |s, cx| s.set_value(current.sub_folder.clone(), window, cx));
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&pattern, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let value = input.read(cx).value().trim().to_string();
+                this.change(cx, |s| s.sub_folder = value);
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            let read = || (pattern::peek_number(), crate::snip::save::screenshots_dir());
+            if let Some((n, pictures)) = crate::blocking::run("hypersnip-preview-read", read).await {
+                let _ = this.update(cx, |t, cx| {
+                    t.number = n;
+                    t.pictures = pictures;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         subs.push(cx.subscribe_in(&folder, window, |this, input, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let value = input.read(cx).value().trim().to_string();
@@ -121,7 +148,7 @@ impl SettingsView {
             }
         })
         .detach();
-        let mut view = SettingsView { folder, capturing: false, focus: cx.focus_handle(), save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
+        let mut view = SettingsView { folder, pattern, number: 1, pictures: None, capturing: false, focus: cx.focus_handle(), save_gen: 0, glass: Glass::default(), glass_wanted: false, glass_applied: false, _subs: subs };
         view.start_glass(hwnd, look.glass, look.palette.dark, window, cx);
         view
     }
@@ -219,6 +246,49 @@ impl SettingsView {
             }
         })
         .detach();
+    }
+
+    /// The sub folder field with its insert menu and, under them, the folder the next snip goes to.
+    fn pattern_field(&self, s: &Settings, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = crate::snip::save::local_time();
+        let sub = pattern::expand(s.sub_pattern(), &now, &pattern::vars(&now, self.number));
+        // the whole path, as it will be written: a relative save folder shows where it really leads
+        let base = if s.save_dir.is_empty() { self.pictures.clone() } else { std::path::absolute(&s.save_dir).ok() };
+        let next = base.map_or_else(|| sub.clone(), |b| b.join(&sub));
+        let view = cx.entity().downgrade();
+        let insert = Button::new("sub-folder-insert").label(text::insert()).dropdown_menu(move |menu, window, cx| {
+            let groups: [(&str, &[&str]); 4] = [
+                (text::date_and_time(), &pattern::DATE),
+                (text::incremental(), &pattern::NUMBERS),
+                (text::random(), &pattern::RANDOM),
+                (text::computer(), &pattern::COMPUTER),
+            ];
+            groups.into_iter().fold(menu, |menu, (name, tokens)| {
+                let view = view.clone();
+                menu.submenu(name, window, cx, move |menu, _, _| {
+                    tokens.iter().fold(menu, |menu, &token| {
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new(format!("{token} - {}", text::pattern_part(token))).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.insert_part(token, window, cx));
+                        }))
+                    })
+                })
+            })
+        });
+        v_flex()
+            .w(px(240.))
+            .gap(px(4.))
+            .child(h_flex().gap(px(6.)).child(div().flex_1().child(Input::new(&self.pattern))).child(insert))
+            .child(div().text_xs().text_color(look.palette.text_secondary).child(text::example_folder(&next.to_string_lossy())))
+    }
+
+    /// Puts a part of the pattern where the field's cursor is.
+    fn insert_part(&mut self, token: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.pattern.update(cx, |input, cx| {
+            input.insert(token, window, cx);
+            input.value().trim().to_string()
+        });
+        self.change(cx, |s| s.sub_folder = value);
     }
 
     fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -452,6 +522,13 @@ impl Render for SettingsView {
                     .bg(p.content_bg)
                     .child(row(text::save_folder(), Some(text::save_folder_hint()), &look, div().w(px(240.)).child(Input::new(&self.folder))))
                     .child(row(
+                        text::sub_folders(),
+                        Some(text::sub_folders_hint()),
+                        &look,
+                        switch("sub_folder_on", s.sub_folder_on, &look, cx, |this, cx| this.change(cx, |s| s.sub_folder_on = !s.sub_folder_on)),
+                    ))
+                    .when(s.sub_folder_on, |d| d.child(row(text::sub_folder_pattern(), None, &look, self.pattern_field(&s, &look, cx))))
+                    .child(row(
                         text::autosave(),
                         Some(text::autosave_hint()),
                         &look,
@@ -462,6 +539,12 @@ impl Render for SettingsView {
                         Some(text::instant_hint()),
                         &look,
                         switch("instant", s.instant, &look, cx, |this, cx| this.change(cx, |s| s.instant = !s.instant)),
+                    ))
+                    .child(row(
+                        text::snip_loupe(),
+                        Some(text::snip_loupe_hint()),
+                        &look,
+                        switch("snip_loupe", s.snip_loupe, &look, cx, |this, cx| this.change(cx, |s| s.snip_loupe = !s.snip_loupe)),
                     ))
                     .child(row(
                         text::sound(),
@@ -489,6 +572,12 @@ impl Render for SettingsView {
                         Some(text::pin_borderless_hint()),
                         &look,
                         switch("pin_borderless", s.pin_borderless, &look, cx, |this, cx| this.change(cx, |s| s.pin_borderless = !s.pin_borderless)),
+                    ))
+                    .child(row(
+                        text::markdown(),
+                        Some(text::markdown_hint()),
+                        &look,
+                        switch("markdown", s.markdown, &look, cx, |this, cx| this.change(cx, |s| s.markdown = !s.markdown)),
                     ))
                     .child(row(
                         text::after_snip(),

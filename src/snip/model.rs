@@ -102,6 +102,11 @@ impl Model {
         Outcome::Cancel
     }
 
+    /// Where the pointer was last seen, on whichever monitor.
+    pub fn pointer(&self) -> Option<Pt> {
+        self.pointer
+    }
+
     /// Whether a region is being dragged now.
     pub fn dragging(&self) -> bool {
         self.drag_from.is_some()

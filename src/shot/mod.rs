@@ -38,6 +38,7 @@
 //! | `plan.rs` | pure: where the toolbar and the notice go, what is dimmed, the notice's words and rules, the Escape edge |
 //! | `finish.rs` | the cut, the formats, the clipboard and the file, over a clipboard trait |
 //! | `overlay.rs` | the window of one monitor |
+//! | `loupe.rs` | the pixels around the pointer, large, while a region is chosen |
 //! | `toolbar.rs` | Region / Window / Screen and the close button |
 //! | `notice.rs` | "Copied to the clipboard" and Save |
 //! | `bar.rs` | the glass and the fill the toolbar and the notice share |
@@ -49,9 +50,11 @@ mod annot_bar;
 mod annotate;
 mod bar;
 mod finish;
+mod loupe;
 mod notice;
 mod ocr_view;
 mod overlay;
+mod pieces;
 mod pin;
 pub mod plan;
 mod recording;
@@ -73,7 +76,9 @@ use crate::win::monitors::MonitorInfo;
 use crate::annot::input::{self, Command};
 use crate::annot::model::{Color, Item, Tool};
 use annot_bar::{AnnotBarView, BarAction};
-use annotate::Annot;
+pub use annotate::ShelfError;
+use annotate::{Annot, Kept, Options};
+use pieces::ToKeep;
 use finish::{Output, Source};
 use notice::NoticeView;
 use ocr_view::OcrView;
@@ -556,6 +561,10 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                     } else {
                         Vec::new()
                     };
+                    let steps = crate::snip::keys::take_steps();
+                    if steps != (0, 0) {
+                        step_pointer(steps, cx);
+                    }
                     for key in pressed {
                         match key {
                             Key::Escape => {
@@ -563,6 +572,8 @@ fn begin(captured: Captured, chosen: Option<Rect>, cx: &mut App) {
                                 return false;
                             }
                             Key::Tab => toggle_snap(cx),
+                            // (counted as steps, below)
+                            Key::Left | Key::Up | Key::Right | Key::Down => {}
                             Key::Full => {
                                 if full_screen(cx) {
                                     return false;
@@ -649,9 +660,39 @@ fn toggle_snap(cx: &mut App) {
     }
 }
 
+/// The arrows while the region is being chosen: the pointer itself goes `d` screen pixels further (within the screens), and the mouse
+/// move this makes is what the model hears, as from the hand.
+fn step_pointer(d: (i32, i32), cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let limit = state.read(cx).model.limit();
+    let Some(at) = crate::win::pointer::position() else { return };
+    let to = ((at.0 + d.0).clamp(limit.left, limit.right - 1), (at.1 + d.1).clamp(limit.top, limit.bottom - 1));
+    cx.defer(move |_| crate::win::pointer::move_to(to));
+}
+
+/// A left click sent into the overlay window that holds the screen point, as the system would: what is drawn over the picture gets
+/// it first.
+#[cfg(debug_assertions)]
+fn test_press(at: (i32, i32), cx: &mut App) {
+    let Some(session) = cx.try_global::<Session>() else { return };
+    let monitors = session.state.read(cx).model.monitors().to_vec();
+    let Some((ix, m)) = monitors.iter().enumerate().find(|(_, m)| m.rect.contains(at.0, at.1)) else { return };
+    let Some(window) = session.overlays.get(ix).copied() else { return };
+    let position = point(px((at.0 - m.rect.left) as f32 / m.scale), px((at.1 - m.rect.top) as f32 / m.scale));
+    // (after this update: the overlay's view must not be borrowed while its window handles the events)
+    let _ = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
+        let down = MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        let up = MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+}
+
 /// One step of the debug build's test script (`testhook`), through the functions a key or a click calls.
 #[cfg(debug_assertions)]
 pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
+    use crate::annot::boxed::BoxChoice;
+    use crate::annot::line::LabelChoice;
     use crate::testhook::Step;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
     match step {
@@ -660,10 +701,12 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
             cx.notify();
         }),
         Step::Tab => toggle_snap(cx),
+        Step::Arrows(dx, dy) => crate::snip::keys::add_steps((dx, dy)),
         Step::Full => {
             full_screen(cx);
         }
         Step::Take(region) => take(region, cx),
+        Step::Zoom(at, n) => annot_zoom(f32::from(n), Some((at.0 as f32, at.1 as f32)), cx),
         Step::Select(region) => select(region, cx),
         Step::Cancel => cancel(cx),
         Step::Wait => {}
@@ -675,14 +718,14 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
         Step::Drag { from, to, shift } => {
             // (the same three calls the overlay makes, with a point in the middle: a drag is a press, moves and a release)
             let f = |p: (i32, i32)| (p.0 as f32, p.1 as f32);
-            annot_pointer(Ptr::Down, f(from), shift, cx);
-            annot_pointer(Ptr::Move, ((from.0 + to.0) as f32 / 2.0, (from.1 + to.1) as f32 / 2.0), shift, cx);
-            annot_pointer(Ptr::Move, f(to), shift, cx);
-            annot_pointer(Ptr::Up, f(to), shift, cx);
+            annot_pointer(Ptr::Down, f(from), shift, 1, cx);
+            annot_pointer(Ptr::Move, ((from.0 + to.0) as f32 / 2.0, (from.1 + to.1) as f32 / 2.0), shift, 1, cx);
+            annot_pointer(Ptr::Move, f(to), shift, 1, cx);
+            annot_pointer(Ptr::Up, f(to), shift, 1, cx);
         }
         Step::Click(at) => {
-            annot_pointer(Ptr::Down, (at.0 as f32, at.1 as f32), false, cx);
-            annot_pointer(Ptr::Up, (at.0 as f32, at.1 as f32), false, cx);
+            annot_pointer(Ptr::Down, (at.0 as f32, at.1 as f32), false, 1, cx);
+            annot_pointer(Ptr::Up, (at.0 as f32, at.1 as f32), false, 1, cx);
         }
         Step::Type(text) => annot_command(Command::Type(text), cx),
         Step::Command(c) => annot_command(c, cx),
@@ -698,6 +741,108 @@ pub(crate) fn test_step(step: crate::testhook::Step, cx: &mut App) {
             });
         }
         Step::Pin => annot_do(BarAction::Pin, cx),
+        Step::Style(button) => annot_do(BarAction::Style(button), cx),
+        Step::Background => annot_do(BarAction::ToggleBackground, cx),
+        Step::Press(at) => test_press(at, cx),
+        Step::LineOptions => annot_do(BarAction::LineOptions, cx),
+        Step::Line(choice) => annot_do(BarAction::Line(choice), cx),
+        Step::BoxOptions => annot_do(BarAction::BoxOptions, cx),
+        Step::Picker => annot_do(BarAction::Picker, cx),
+        Step::Shape(entry) => annot_do(BarAction::Shape(entry), cx),
+        Step::Tip(at) => {
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Tip).map(|(_, p)| a.to_screen(p))
+            });
+            if let Some(from) = grip {
+                let to = (at.0 as f32, at.1 as f32);
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::Piece(choice) => annot_do(BarAction::Piece(choice), cx),
+        Step::CropPiece => annot_do(BarAction::CropPiece, cx),
+        Step::Corner(which, at) => {
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Edge(which)).map(|(_, p)| a.to_screen(p))
+            });
+            if let Some(from) = grip {
+                let to = (at.0 as f32, at.1 as f32);
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::Insert(n) | Step::Unkeep(n) => {
+            let id = state.read(cx).annot.as_ref().and_then(|a| a.shelf.entries.get(n.checked_sub(1)?).map(|k| k.id));
+            if let Some(id) = id {
+                annot_do(if matches!(step, Step::Insert(_)) { BarAction::BufferInsert(id) } else { BarAction::BufferRemove(id) }, cx);
+            }
+        }
+        // (with a piece selected, `border=` and `opacity=` are its; with a line's text, `font=` and `text_size=` are that text's)
+        Step::Box(choice) => {
+            let piece = state.read(cx).annot.as_ref().is_some_and(|a| a.doc.piece_shown().is_some());
+            match choice {
+                BoxChoice::Dash(d) if piece => return annot_do(BarAction::Piece(crate::annot::model::PieceChoice::Border(Some(d))), cx),
+                BoxChoice::Opacity(o) if piece => return annot_do(BarAction::Piece(crate::annot::model::PieceChoice::Opacity(o)), cx),
+                _ => {}
+            }
+            let named = state.read(cx).annot.as_ref().is_some_and(|a| a.doc.label_shown().is_some());
+            match choice {
+                BoxChoice::Font(f) if named => annot_do(BarAction::Label(LabelChoice::Font(f)), cx),
+                BoxChoice::Size(s) if named => annot_do(BarAction::Label(LabelChoice::Size(s)), cx),
+                _ => annot_do(BarAction::Box(choice), cx),
+            }
+        }
+        Step::Label(choice) => annot_do(BarAction::Label(choice), cx),
+        Step::TextCard => annot_do(BarAction::LabelCard, cx),
+        Step::Layer(to) => annot_do(BarAction::Layer(to), cx),
+        Step::Double(at) => {
+            for clicks in [1, 2] {
+                annot_pointer(Ptr::Down, (at.0 as f32, at.1 as f32), false, clicks, cx);
+                annot_pointer(Ptr::Up, (at.0 as f32, at.1 as f32), false, clicks, cx);
+            }
+        }
+        Step::Angle(degrees) => {
+            // (the rotation handle is dragged round the middle by what is missing)
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                let crate::annot::model::Kind::Boxed(b) = &it.kind else { return None };
+                let from = a.doc.grips_of(it).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Rotate)?.1;
+                let to = crate::annot::boxed::turn(from, b.middle(), (degrees as f32).to_radians() - b.angle);
+                Some((a.to_screen(from), a.to_screen(to)))
+            });
+            if let Some((from, to)) = grip {
+                annot_pointer(Ptr::Down, from, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::Width(x) => {
+            let grip = state.read(cx).annot.as_ref().and_then(|a| {
+                let it = a.doc.item(a.doc.selected?)?;
+                it.grips(a.doc.reach_unit()).into_iter().find(|(g, _)| *g == crate::annot::model::Grip::Width).map(|(_, p)| a.to_screen(p))
+            });
+            if let Some(g) = grip {
+                let to = (x as f32, g.1);
+                annot_pointer(Ptr::Down, g, false, 1, cx);
+                annot_pointer(Ptr::Move, to, false, 1, cx);
+                annot_pointer(Ptr::Up, to, false, 1, cx);
+            }
+        }
+        Step::State => {
+            let line = state.read(cx).annot.as_ref().map(|a| {
+                let d = &a.doc;
+                let lit: Vec<_> = crate::annot::markup::Button::ALL.into_iter().filter(|b| d.style_lit(*b)).collect();
+                match d.editor() {
+                    Some(e) => format!("typing text={:?} selected={:?} caret={} lit={lit:?} box={:?}", e.text(), e.selected(), e.caret(), d.editing().and_then(|id| d.item(id)).map(|i| i.bounds())),
+                    None => format!("not typing, {} items, selected={:?}, options open={:?} {:?}", d.items.len(), d.selected.and_then(|id| d.item(id)).map(|i| &i.kind), a.panel, d.line_look()),
+                }
+            });
+            log::warn!("test state: {}", line.unwrap_or_default());
+        }
         Step::Ocr => annot_do(BarAction::Ocr, cx),
     }
 }
@@ -746,8 +891,12 @@ fn select_with(region: Rect, tools: bool, cx: &mut App) {
     };
     let on = plan::notice_monitor(&region, &monitors);
     let Some(m) = monitors.get(on).copied() else { return };
+    let markdown = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.markdown);
     state.update(cx, |s, cx| {
-        s.annot = Some(Annot::new(region, limit, m.scale));
+        let mut annot = Annot::new(region, limit, m.scale);
+        annot.bar = plan::annot_bar_rect(&region, &m);
+        annot.doc.markdown = markdown;
+        s.annot = Some(annot);
         cx.notify();
     });
     // the mode toolbar goes (its modes were for choosing)
@@ -801,28 +950,90 @@ pub(crate) enum Ptr {
     Up,
 }
 
-pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App) {
+pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, clicks: usize, cx: &mut App) {
     use crate::annot::gesture::Done;
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let mut view_only = false;
     let done = state.update(cx, |s, cx| {
         let a = s.annot.as_mut()?;
+        // (a press on the picture closes the options, and does what it does without them)
+        if kind == Ptr::Down {
+            a.panel = None;
+        }
+        let shift = shift && a.stepped != Some((p.0.round() as i32, p.1.round() as i32));
+        // Zoomed in, the pointer is a screen point and everything below works in picture points. A press outside the snip is
+        // nothing; a drag stops at its edge.
+        let mut p = p;
+        a.doc.zoom = a.zoom();
+        if a.zoom() > 1.0 {
+            let sel = a.doc.sel_f();
+            if kind == Ptr::Down && !sel.contains(p) && a.doc.width_grip_at(a.to_doc(p)).is_none() {
+                // (a press ends the typing wherever it is)
+                a.doc.finish_edit();
+                view_only = true;
+                cx.notify();
+                return None;
+            }
+            if a.doc.width_grip_at(a.to_doc(p)).is_none() {
+                p = (p.0.clamp(sel.l, sel.r), p.1.clamp(sel.t, sel.b));
+            }
+            match kind {
+                // (with the select tool, a drag over nothing moves the view)
+                Ptr::Down if a.doc.tool == Tool::Select && a.doc.top_hit(a.to_doc(p)).is_none() && !a.doc.grip_at(a.to_doc(p)) && !a.doc.in_open_text(a.to_doc(p)) => {
+                    a.doc.finish_edit();
+                    view_only = true;
+                    a.doc.selected = None;
+                    a.pan_begin(p);
+                    cx.notify();
+                    return None;
+                }
+                Ptr::Move if a.pan_to(p) => {
+                    cx.notify();
+                    return None;
+                }
+                Ptr::Up if a.pan_end() => return None,
+                _ => {}
+            }
+            p = a.to_doc(p);
+        }
         let r = match kind {
             Ptr::Down => {
-                a.gesture.press(&mut a.doc, p, shift);
+                if a.doc.tool == Tool::Eraser {
+                    a.pick_erase_color(&s.sources, p);
+                }
+                a.gesture.press_counted(&mut a.doc, p, shift, clicks);
                 Done::Nothing
             }
             Ptr::Move => {
                 if !a.gesture.active() {
                     return None;
                 }
+                a.lift(&s.sources, p);
                 a.gesture.moved(&mut a.doc, p, shift);
+                // (a magnifying glass shows what is under it while it is dragged)
+                let glass = |i: &Item| matches!(i.kind, crate::annot::model::Kind::Lens { .. });
+                if a.doc.draft.as_ref().is_some_and(glass) || a.doc.selected.and_then(|id| a.doc.item(id)).is_some_and(glass) {
+                    a.refresh_patches(&s.sources);
+                }
                 Done::Nothing
             }
-            Ptr::Up => a.gesture.released(&mut a.doc, p, shift),
+            Ptr::Up => {
+                a.lift(&s.sources, p);
+                match a.gesture.released(&mut a.doc, p, shift) {
+                    Done::Fill { from, within } if a.fill(&s.sources, from, within) => Done::Changed,
+                    Done::Fill { .. } => Done::Nothing,
+                    done => done,
+                }
+            }
         };
         cx.notify();
         Some(r)
     });
+    drop_retired(&state, cx);
+    // (nothing was drawn, but the keys must hear that the typing ended)
+    if view_only {
+        return annot_after(cx);
+    }
     let Some(done) = done else { return };
     if let Done::Pick(at) = done {
         let picked = state.read(cx).pixel_at((at.0.round() as i32, at.1.round() as i32));
@@ -841,6 +1052,53 @@ pub(crate) fn annot_pointer(kind: Ptr, p: (f32, f32), shift: bool, cx: &mut App)
     }
 }
 
+/// Lets go of the preview pictures that were replaced (their textures would stay until the overlay goes).
+fn drop_retired(state: &Entity<State>, cx: &mut App) {
+    let retired = state.update(cx, |s, _| s.annot.as_mut().map(Annot::take_retired).unwrap_or_default());
+    for image in retired {
+        cx.drop_image(image, None);
+    }
+}
+
+/// The wheel over the snip, or Ctrl+Plus / Minus / 0 (`steps`: notches, maybe a fraction of one; 0 is back to normal). `at`: the
+/// screen point that stays put.
+pub(crate) fn annot_zoom(steps: f32, at: Option<(f32, f32)>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return };
+        // (not in the middle of a drag: the points of it are already in the picture)
+        if a.gesture.active() || at.is_some_and(|p| !a.doc.sel_f().contains(p)) {
+            return;
+        }
+        if steps == 0.0 {
+            a.zoom_reset();
+        } else {
+            a.zoom_by(1.25f32.powf(steps), at);
+        }
+        a.doc.zoom = a.zoom();
+        cx.notify();
+    });
+}
+
+/// The middle button drags the zoomed view.
+pub(crate) fn annot_pan(kind: Ptr, p: (f32, f32), cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    state.update(cx, |s, cx| {
+        let Some(a) = s.annot.as_mut() else { return };
+        match kind {
+            Ptr::Down if !a.gesture.active() => a.pan_begin(p),
+            Ptr::Down => {}
+            Ptr::Move => {
+                a.pan_to(p);
+            }
+            Ptr::Up => {
+                a.pan_end();
+            }
+        }
+        cx.notify();
+    });
+}
+
 /// After a change that is over: the typing mode of the key hook follows the text being typed, and the censors' previews are made.
 fn annot_after(cx: &mut App) {
     let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
@@ -850,18 +1108,30 @@ fn annot_after(cx: &mut App) {
         if !a.gesture.active() {
             a.refresh_patches(&sources);
         }
+        // (what they were open for is gone: one panel never turns into the other)
+        let picking = a.panel == Some(Options::Shapes) && a.doc.tool == Tool::Shape && a.doc.selected.is_none();
+        let labelled = a.panel == Some(Options::Text) && a.doc.label_shown().is_some() && a.doc.editing().is_none();
+        if a.panel != a.options_offered() && !picking && !labelled && a.panel != Some(Options::Buffer) {
+            a.panel = None;
+        }
         cx.notify();
-        Some(a.doc.editing.is_some())
+        Some(a.doc.editing().is_some())
     });
     if let (Some(typing), Some(k)) = (typing, cx.try_global::<Session>().and_then(|s| s._keys.as_ref())) {
         k.set_typing(typing);
     }
+    drop_retired(&state, cx);
 }
 
 /// One key of the session, from the hook.
 fn annot_key(ev: input::KeyInput, cx: &mut App) {
-    let typing = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.editing.is_some()));
-    if let Some(cmd) = input::command(&ev, typing) {
+    let typing = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.editing().is_some()));
+    if let Some(mut cmd) = input::command(&ev, typing) {
+        // Ctrl+C means the chosen area or piece when there is one. The Copy button and Enter stay the whole snip.
+        let piece = cx.try_global::<Session>().is_some_and(|s| s.state.read(cx).annot.as_ref().is_some_and(|a| a.doc.area.is_some() || a.doc.selected_piece().is_some()));
+        if cmd == Command::Copy && !typing && piece {
+            cmd = Command::CopyPiece;
+        }
         annot_command(cmd, cx);
     }
 }
@@ -885,21 +1155,29 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
     match cmd {
         Command::Copy => return finish_annot(Finish::CopyOnly, cx),
         Command::Save => return finish_annot(Finish::Save, cx),
+        // (Enter leaves crop mode first)
+        Command::Default if state.update(cx, |s, cx| {
+            cx.notify();
+            s.annot.as_mut().is_some_and(Annot::leave_crop)
+        }) => return annot_after(cx),
         Command::Default => return finish_annot(Finish::Default, cx),
+        Command::Zoom(steps) => return annot_zoom(f32::from(steps), None, cx),
+        Command::Buffer => return annot_do(BarAction::Buffer, cx),
+        Command::SaveToBuffer => return annot_do(BarAction::SaveToBuffer, cx),
         _ => {}
     }
     let mut cancel_it = false;
+    // (the clipboard is asked after the state is let go of, and answers later)
+    let mut copy = None;
+    let mut paste = None;
     state.update(cx, |s, cx| {
         let Some(a) = s.annot.as_mut() else { return };
+        if matches!(cmd, Command::CopyPiece | Command::Cut | Command::Paste | Command::Delete) {
+            a.gesture.abort(&mut a.doc);
+        }
         match cmd {
             Command::Tool(t) => {
-                a.doc.finish_edit();
-                a.gesture.abort(&mut a.doc);
-                a.doc.tool = t;
-                // (a drawing tool starts afresh: the colour and size it is given must not recolour the item last drawn)
-                if t != Tool::Select {
-                    a.doc.selected = None;
-                }
+                a.pick_tool(t);
             }
             Command::Undo => {
                 a.gesture.abort(&mut a.doc);
@@ -909,16 +1187,14 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.gesture.abort(&mut a.doc);
                 a.doc.redo();
             }
-            Command::Delete => {
-                a.doc.delete_selected();
+            Command::Delete => a.delete(&s.sources),
+            Command::CopyPiece => a.copy_piece(&s.sources),
+            Command::Cut => a.cut(&s.sources),
+            Command::Paste => {
+                a.doc.paste();
             }
             Command::Escape => {
-                // a drag in the air is dropped first, then the typing ends, then the selection goes, and only then the snip is cancelled
-                if a.gesture.active() {
-                    a.gesture.abort(&mut a.doc);
-                } else if !a.doc.escape() {
-                    cancel_it = true;
-                }
+                cancel_it = !a.escape();
             }
             Command::Type(t) => {
                 a.doc.type_text(&t);
@@ -930,14 +1206,199 @@ pub(crate) fn annot_command(cmd: Command, cx: &mut App) {
                 a.doc.type_text("\n");
             }
             Command::FinishText => a.doc.finish_edit(),
-            Command::Copy | Command::Save | Command::Default => {}
+            Command::Caret(to, extend) => {
+                a.doc.caret_to(to, extend);
+            }
+            Command::SelectAll => {
+                a.doc.move_caret(|e| e.select_all());
+            }
+            Command::BackspaceWord => {
+                a.doc.edit(|e| e.delete_back(true));
+            }
+            Command::DeleteForward(word) => {
+                a.doc.edit(|e| e.delete_forward(word));
+            }
+            Command::TextCopy | Command::TextCut => {
+                copy = a.doc.editor().map(|e| e.selected().to_string()).filter(|t| !t.is_empty());
+                if cmd == Command::TextCut && copy.is_some() {
+                    a.doc.edit(|e| e.delete_back(false));
+                }
+            }
+            Command::TextPaste => paste = a.doc.typing_session(),
+            Command::Style(mark) => {
+                a.doc.style(crate::annot::markup::Button::Mark(mark));
+            }
+            // (the loupe first; else the item, but not during a drag: the pointer has it)
+            Command::Nudge(dx, dy) => {
+                if let Some(to) = crate::win::pointer::position().and_then(|at| a.aim(at, (dx, dy))) {
+                    // (after this update: moving the pointer sends the overlay a mouse move at once)
+                    cx.defer(move |_| crate::win::pointer::move_to(to));
+                } else if !a.gesture.active() {
+                    a.nudge(&s.sources, (dx as f32, dy as f32));
+                }
+            }
+            Command::Copy | Command::Save | Command::Default | Command::Zoom(_) | Command::Buffer | Command::SaveToBuffer => {}
         }
         cx.notify();
     });
     if cancel_it {
         return cancel(cx);
     }
+    if let Some(text) = copy {
+        crate::snip::clip::copy_text(text);
+    }
+    if let Some((session, single_line)) = paste {
+        let read = crate::snip::clip::paste_text(single_line);
+        cx.spawn(async move |cx| {
+            let Some(text) = read.await else { return };
+            cx.update(|cx| {
+                let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+                state.update(cx, |s, cx| {
+                    if s.annot.as_mut().is_some_and(|a| a.doc.paste_into(session, &text)) {
+                        cx.notify();
+                    }
+                });
+                annot_after(cx);
+            });
+        })
+        .detach();
+    }
     annot_after(cx);
+}
+
+fn toggle_buffer(state: &Entity<State>, cx: &mut App) {
+    let opened = state.update(cx, |s, cx| {
+        let a = s.annot.as_mut()?;
+        let open = a.panel != Some(Options::Buffer);
+        a.panel = open.then_some(Options::Buffer);
+        a.shelf.error = None;
+        cx.notify();
+        Some(open)
+    });
+    if opened == Some(true) {
+        buffer_work(state, |_| Ok(None), cx);
+    }
+    annot_after(cx);
+}
+
+fn save_to_buffer(state: &Entity<State>, cx: &mut App) {
+    let taken = state.update(cx, |s, cx| {
+        let sources = s.sources.clone();
+        let a = s.annot.as_mut()?;
+        a.gesture.abort(&mut a.doc);
+        let pick = a.for_buffer(&sources);
+        a.panel = Some(Options::Buffer);
+        a.shelf.error = pick.is_none().then_some(ShelfError::Save);
+        cx.notify();
+        Some((pick?, sources))
+    });
+    annot_after(cx);
+    let Some((pick, sources)) = taken else { return };
+    let work = move |dir: &std::path::Path| {
+        let failed = |why: String| (ShelfError::Save, why);
+        let frame = match pick {
+            ToKeep::Cut(f) => f,
+            ToKeep::Whole { region, items, connect_steps } => finish::crop_annotated(&sources, region, &items, connect_steps).ok_or_else(|| failed("the snip could not be cut".into()))?,
+        };
+        crate::snip::buffer::save(dir, &frame).map(Some).map_err(|e| failed(e.to_string()))
+    };
+    buffer_work(state, work, cx);
+}
+
+/// One thing done to the buffer's folder at a time.
+static BUFFER: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// `work` on the buffer's folder, then the folder listed again for the panel, all on a thread of their own. `work` returns the id of
+/// a picture it saved. What comes back for a snip that has ended is dropped; the write itself is still waited for.
+fn buffer_work(state: &Entity<State>, work: impl FnOnce(&std::path::Path) -> Result<Option<u64>, (ShelfError, String)> + Send + 'static, cx: &mut App) {
+    work_begin();
+    let scale = state.read(cx).model.monitors().iter().fold(1.0f32, |s, m| s.max(m.scale));
+    let fit = ((plan::THUMB_W * scale).round() as u32, (plan::THUMB_H * scale).round() as u32);
+    let done = crate::blocking::run("hypersnip-buffer", move || {
+        let mut seq = BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = crate::snip::buffer::dir();
+        let worked = match &dir {
+            Some(dir) => work(dir),
+            None => Err((ShelfError::Save, "there is no folder for it".into())),
+        };
+        let listed = dir.map(|dir| crate::snip::buffer::list(&dir, fit));
+        *seq += 1;
+        (*seq, worked, listed)
+    });
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let done = done.await;
+        cx.update(|cx| {
+            let current = state.upgrade().filter(|state| cx.try_global::<Session>().is_some_and(|s| s.state == *state));
+            if let (Some((seq, worked, listed)), Some(state)) = (done, current) {
+                let (newest, mut error) = match worked {
+                    Ok(id) => (id, None),
+                    Err((kind, why)) => {
+                        log::warn!("snip: the buffer: {why}");
+                        (None, Some(kind))
+                    }
+                };
+                let entries = match listed {
+                    Some(Ok(v)) => Some(v.into_iter().filter_map(kept_of).collect()),
+                    Some(Err(e)) => {
+                        log::warn!("snip: the buffer could not be listed: {e}");
+                        error = error.or(Some(ShelfError::Read));
+                        None
+                    }
+                    None => None,
+                };
+                state.update(cx, |s, cx| {
+                    if let Some(a) = s.annot.as_mut() {
+                        if let Some(entries) = entries {
+                            a.restock(seq, entries);
+                        }
+                        a.shelf.newest = newest.or(a.shelf.newest);
+                        a.shelf.error = error.or(a.shelf.error);
+                    }
+                    cx.notify();
+                });
+                drop_retired(&state, cx);
+            }
+            work_end(cx);
+        });
+    })
+    .detach();
+}
+
+/// A listed picture with its thumbnail as the toolkit draws it.
+fn kept_of(e: crate::snip::buffer::Entry) -> Option<Kept> {
+    let size = (e.thumb.width, e.thumb.height);
+    let thumb = image::RgbaImage::from_raw(size.0, size.1, e.thumb.bgra)?;
+    Some(Kept { id: e.id, size: e.size, thumb: Arc::new(RenderImage::new(vec![image::Frame::new(thumb)])), thumb_size: size })
+}
+
+fn insert_from_buffer(state: &Entity<State>, id: u64, cx: &mut App) {
+    let read = crate::blocking::run("hypersnip-buffer-read", move || {
+        let dir = crate::snip::buffer::dir().ok_or_else(|| "there is no folder for it".to_string())?;
+        crate::snip::buffer::read(&dir, id).map_err(|e| e.to_string())
+    });
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let read = read.await;
+        cx.update(|cx| {
+            let Some(state) = state.upgrade().filter(|state| cx.try_global::<Session>().is_some_and(|s| s.state == *state)) else { return };
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    match read {
+                        Some(Ok(frame)) => a.insert(frame),
+                        other => {
+                            log::warn!("snip: a picture of the buffer could not be read: {:?}", other.map(|r| r.map(|_| ())));
+                            a.panel = Some(Options::Buffer);
+                            a.shelf.error = Some(ShelfError::Read);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        });
+    })
+    .detach();
 }
 
 /// A button of the annotation bar.
@@ -950,6 +1411,9 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
         BarAction::Copy => annot_command(Command::Copy, cx),
         BarAction::Save => annot_command(Command::Save, cx),
         BarAction::SaveAs => finish_annot(Finish::SaveAs, cx),
+        BarAction::Cut => annot_command(Command::Cut, cx),
+        BarAction::CopyPiece => annot_command(Command::CopyPiece, cx),
+        BarAction::Paste => annot_command(Command::Paste, cx),
         BarAction::Close => cancel(cx),
         BarAction::Pin => pin_annot(cx),
         BarAction::Ocr => run_ocr_annot(cx),
@@ -977,6 +1441,122 @@ pub(crate) fn annot_do(action: BarAction, cx: &mut App) {
                     a.doc.finish_edit();
                     a.doc.tool = Tool::Censor;
                     a.doc.set_censor_mode(m);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Style(button) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.style(button);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Picker => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.picker_button();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Shape(entry) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.choose_shape(entry);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::LineOptions | BarAction::BoxOptions => {
+            let options = if action == BarAction::LineOptions { Options::Line } else { Options::Box };
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.panel = (a.panel != Some(options)).then_some(options);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Line(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_line(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Label(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_label(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::LabelCard => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.panel = (a.panel != Some(Options::Text)).then_some(Options::Text);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Box(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_box(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Piece(choice) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.choose_piece(choice);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::CropPiece => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.gesture.abort(&mut a.doc);
+                    a.doc.toggle_crop();
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::Buffer => toggle_buffer(&state, cx),
+        BarAction::SaveToBuffer => save_to_buffer(&state, cx),
+        BarAction::BufferInsert(id) => insert_from_buffer(&state, id, cx),
+        BarAction::BufferRemove(id) => {
+            buffer_work(&state, move |dir| crate::snip::buffer::remove(dir, id).map_err(|e| (ShelfError::Remove, e.to_string())).map(|()| None), cx);
+        }
+        BarAction::Layer(to) => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.reorder(to);
+                }
+                cx.notify();
+            });
+            annot_after(cx);
+        }
+        BarAction::ToggleBackground => {
+            state.update(cx, |s, cx| {
+                if let Some(a) = s.annot.as_mut() {
+                    a.doc.toggle_background();
                 }
                 cx.notify();
             });

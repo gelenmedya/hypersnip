@@ -1,6 +1,11 @@
 //! Every string the interface shows, in one place. Each goes through `t!` (see `i18n.rs`); the keys are English and are listed in
 //! `i18n_en.rs` and `locales/_source.json` (a test checks the three agree).
 
+use crate::annot::boxed::{BoxChoice, Pattern, TextSize};
+use crate::annot::shapes::Heading;
+use crate::annot::text_layout::{Align, TextFont};
+use crate::annot::line::{Choice, Dash, End, Route, LabelChoice, Place, Side};
+use crate::annot::model::Layer;
 use crate::annot::model::{CensorMode, Tool};
 use crate::i18n::{fill, t};
 
@@ -65,12 +70,74 @@ pub fn snip_name() -> &'static str {
     t!("Screen snip")
 }
 
+pub fn snip_loupe() -> &'static str {
+    t!("Magnifying glass while choosing a region")
+}
+pub fn snip_loupe_hint() -> &'static str {
+    t!("Shows the pixels around the pointer, large, to put the corners exactly. The arrow keys move the pointer by a pixel either way.")
+}
+
 // The settings window
 pub fn settings_title() -> &'static str {
     t!("hypersnip settings")
 }
 pub fn save_folder() -> &'static str {
     t!("Save folder")
+}
+pub fn sub_folders() -> &'static str {
+    t!("Sort into sub folders")
+}
+pub fn sub_folders_hint() -> &'static str {
+    t!("Saved snips and GIFs go into a folder inside the save folder, named by a pattern")
+}
+pub fn sub_folder_pattern() -> &'static str {
+    t!("Sub folder pattern")
+}
+pub fn insert() -> &'static str {
+    t!("Insert")
+}
+pub fn date_and_time() -> &'static str {
+    t!("Date and time")
+}
+pub fn incremental() -> &'static str {
+    t!("Incremental")
+}
+pub fn random() -> &'static str {
+    t!("Random")
+}
+pub fn computer() -> &'static str {
+    t!("Computer")
+}
+/// What a part of the sub folder pattern stands for, in the insert menu.
+pub fn pattern_part(token: &str) -> &'static str {
+    match token {
+        "%y" => t!("Year"),
+        "%yy" => t!("Year (2 digits)"),
+        "%mo" => t!("Month"),
+        "%mon" => t!("Month name (local language)"),
+        "%mon2" => t!("Month name (English)"),
+        "%w" => t!("Day name (local language)"),
+        "%w2" => t!("Day name (English)"),
+        "%wy" => t!("Week of year"),
+        "%d" => t!("Day"),
+        "%h" => t!("Hour"),
+        "%mi" => t!("Minute"),
+        "%s" => t!("Second"),
+        "%pm" => t!("AM or PM"),
+        "%i" => t!("Running number (%i{4} gives 0042)"),
+        "%ia" => t!("Running number with letters"),
+        "%ix" => t!("Running number, hexadecimal"),
+        "%rn" => t!("Random digit (%rn{4} gives four)"),
+        "%ra" => t!("Random letter or digit"),
+        "%rx" => t!("Random hexadecimal digit"),
+        "%guid" => t!("Random identifier (GUID)"),
+        "%cn" => t!("Computer name"),
+        "%un" => t!("User name"),
+        _ => "",
+    }
+}
+pub fn example_folder(folder: &str) -> String {
+    fill(t!("Example: {folder}"), &[("folder", folder)])
 }
 pub fn save_folder_hint() -> &'static str {
     t!("Empty: the Screenshots folder in Pictures")
@@ -234,19 +301,81 @@ pub fn seconds_short(n: u8) -> String {
 pub fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Select => t!("Select"),
+        Tool::Area => t!("Cut out an area"),
         Tool::Arrow => t!("Arrow"),
         Tool::Line => t!("Line"),
         Tool::Rect => t!("Rectangle"),
         Tool::Ellipse => t!("Ellipse"),
+        Tool::Shape => t!("Shapes"),
         Tool::Text => t!("Text"),
         Tool::Pencil => t!("Pencil"),
         Tool::Marker => t!("Marker"),
         Tool::Number => t!("Numbered marker"),
         Tool::Censor => t!("Censor"),
+        Tool::Eraser => t!("Eraser"),
+        Tool::Fill => t!("Fill"),
+        Tool::Lens => t!("Magnifying glass"),
         Tool::Spotlight => t!("Spotlight"),
         Tool::Crop => t!("Crop"),
         Tool::Picker => t!("Pick a colour"),
     }
+}
+pub fn cut_tip() -> &'static str {
+    t!("Cut the area (Ctrl+X)")
+}
+pub fn copy_piece_tip() -> &'static str {
+    t!("Copy the area (Ctrl+C)")
+}
+pub fn save_to_buffer_tip() -> &'static str {
+    t!("Save to buffer (Shift+K)")
+}
+pub fn buffer_tip() -> &'static str {
+    t!("Insert from buffer (K)")
+}
+pub fn buffer_title() -> &'static str {
+    t!("Buffer: click a picture to insert it")
+}
+pub fn buffer_empty() -> &'static str {
+    t!("The buffer is empty. Press Shift+K to keep the snip, a marked area or a piece.")
+}
+pub fn remove_from_buffer() -> &'static str {
+    t!("Remove from buffer")
+}
+pub fn crop_piece() -> &'static str {
+    t!("Crop the picture")
+}
+
+pub fn keep_in_buffer() -> &'static str {
+    t!("Keep in buffer")
+}
+pub fn buffer_error(e: crate::shot::ShelfError) -> &'static str {
+    use crate::shot::ShelfError;
+    match e {
+        ShelfError::Save => t!("The picture could not be saved"),
+        ShelfError::Read => t!("The picture could not be read"),
+        ShelfError::Remove => t!("The picture could not be removed"),
+    }
+}
+pub fn piece_choice(choice: crate::annot::model::PieceChoice) -> &'static str {
+    use crate::annot::line::Dash;
+    use crate::annot::model::PieceChoice;
+    match choice {
+        PieceChoice::Border(None) => t!("No border"),
+        PieceChoice::Border(Some(Dash::Solid)) => t!("Solid border"),
+        PieceChoice::Border(Some(Dash::Dashed)) => t!("Dashed border"),
+        PieceChoice::Border(Some(Dash::Dotted)) => t!("Dotted border"),
+        PieceChoice::Shadow(_) => t!("Drop shadow"),
+        PieceChoice::Opacity(_) => t!("Opacity"),
+    }
+}
+pub fn less_opaque() -> &'static str {
+    t!("Less opaque")
+}
+pub fn more_opaque() -> &'static str {
+    t!("More opaque")
+}
+pub fn paste_tip() -> &'static str {
+    t!("Paste (Ctrl+V)")
 }
 /// "Arrow (A)": the tool's name and the key that picks it.
 pub fn tool_tip(tool: Tool) -> String {
@@ -259,8 +388,270 @@ pub fn censor_name(mode: CensorMode) -> &'static str {
         CensorMode::Solid => t!("Solid block"),
     }
 }
+pub fn background_tip() -> &'static str {
+    t!("Filled background")
+}
 pub fn number_connect_tip() -> &'static str {
     t!("Connect steps")
+}
+pub fn line_options() -> &'static str {
+    t!("Line options")
+}
+pub fn line_route() -> &'static str {
+    t!("Route")
+}
+pub fn line_style() -> &'static str {
+    t!("Style")
+}
+pub fn line_start() -> &'static str {
+    t!("Start")
+}
+pub fn line_end() -> &'static str {
+    t!("End")
+}
+pub fn line_choice(choice: Choice) -> &'static str {
+    match choice {
+        Choice::Route(Route::Straight) => t!("Straight"),
+        Choice::Route(Route::Elbow) => t!("Elbow"),
+        Choice::Route(Route::Curved) => t!("Curved"),
+        Choice::Dash(Dash::Solid) => t!("Solid"),
+        Choice::Dash(Dash::Dashed) => t!("Dashed"),
+        Choice::Dash(Dash::Dotted) => t!("Dotted"),
+        Choice::Start(end) | Choice::End(end) => match end {
+            End::None => t!("None"),
+            End::Arrow => t!("Arrow"),
+            End::OpenArrow => t!("Open arrow"),
+            End::Triangle => t!("Hollow triangle"),
+            End::Diamond => t!("Diamond"),
+            End::HollowDiamond => t!("Hollow diamond"),
+            End::Circle => t!("Circle"),
+            End::Bar => t!("Bar"),
+        },
+    }
+}
+/// A button of the strip at a line's text. On a steep line above and below are left and right of it.
+pub fn label_choice(choice: LabelChoice, steep: bool) -> &'static str {
+    match choice {
+        LabelChoice::Side(Side::Above) if steep => t!("Left of the line"),
+        LabelChoice::Side(Side::Above) => t!("Above the line"),
+        LabelChoice::Side(Side::On) => t!("On the line"),
+        LabelChoice::Side(Side::Below) if steep => t!("Right of the line"),
+        LabelChoice::Side(Side::Below) => t!("Below the line"),
+        LabelChoice::Place(Place::Left) => t!("Along the line: left"),
+        LabelChoice::Place(Place::Right) => t!("Along the line: right"),
+        LabelChoice::Place(_) => t!("Along the line: centred"),
+        LabelChoice::Turn(_) => t!("Turn with line"),
+        LabelChoice::Font(font) => box_choice(BoxChoice::Font(font)),
+        LabelChoice::Size(_) => box_text_size(),
+    }
+}
+pub fn font_and_size() -> &'static str {
+    t!("Font and size")
+}
+pub fn box_options() -> &'static str {
+    t!("Rectangle options")
+}
+pub fn box_border() -> &'static str {
+    t!("Border")
+}
+pub fn box_corners() -> &'static str {
+    t!("Corners")
+}
+pub fn box_fill() -> &'static str {
+    t!("Fill")
+}
+pub fn box_fill_colour() -> &'static str {
+    t!("Fill colour")
+}
+pub fn box_ground() -> &'static str {
+    t!("Background colour")
+}
+/// The same in front of its row, where there is room for one word.
+pub fn box_ground_short() -> &'static str {
+    t!("Background")
+}
+pub fn shape_options() -> &'static str {
+    t!("Shape options")
+}
+pub fn box_font() -> &'static str {
+    t!("Font")
+}
+pub fn box_text_size() -> &'static str {
+    t!("Text size")
+}
+pub fn box_align() -> &'static str {
+    t!("Align")
+}
+pub fn box_layer() -> &'static str {
+    t!("Layer")
+}
+pub fn opacity() -> &'static str {
+    t!("Opacity")
+}
+pub fn box_choice(choice: BoxChoice) -> &'static str {
+    match choice {
+        BoxChoice::Dash(d) => line_choice(Choice::Dash(d)),
+        BoxChoice::Corners(0) => t!("Sharp corners"),
+        BoxChoice::Corners(1) => t!("Small corners"),
+        BoxChoice::Corners(_) => t!("Large corners"),
+        BoxChoice::Pattern(None) => t!("No fill"),
+        BoxChoice::Pattern(Some(p)) => match p {
+            Pattern::Hachure => t!("Hachure"),
+            Pattern::Solid => t!("Solid fill"),
+            Pattern::Zigzag => t!("Zigzag"),
+            Pattern::CrossHatch => t!("Cross-hatch"),
+            Pattern::Dots => t!("Dots"),
+            Pattern::Sunburst => t!("Sunburst"),
+            Pattern::Dashed => t!("Dashed fill"),
+            Pattern::ZigzagLine => t!("Zigzag lines"),
+        },
+        BoxChoice::Paint(None) => t!("Same as the border"),
+        BoxChoice::Paint(Some(_)) => box_fill_colour(),
+        BoxChoice::Ground(None) => t!("No background colour"),
+        BoxChoice::Ground(Some(_)) => box_ground(),
+        BoxChoice::Opacity(_) => opacity(),
+        BoxChoice::Across(Align::Start) => t!("Align left"),
+        BoxChoice::Across(Align::Middle) => t!("Align centre"),
+        BoxChoice::Across(Align::End) => t!("Align right"),
+        BoxChoice::Down(Align::Start) => t!("Align top"),
+        BoxChoice::Down(Align::Middle) => t!("Align middle"),
+        BoxChoice::Down(Align::End) => t!("Align bottom"),
+        BoxChoice::Size(TextSize::S) => t!("Small text"),
+        BoxChoice::Size(TextSize::M) => t!("Medium text"),
+        BoxChoice::Size(TextSize::L) => t!("Large text"),
+        BoxChoice::Size(TextSize::XL) => t!("Very large text"),
+        BoxChoice::Font(TextFont::Normal) => t!("Normal font"),
+        BoxChoice::Font(TextFont::Hand) => t!("Hand-drawn font"),
+        BoxChoice::Font(TextFont::Code) => t!("Code font"),
+        BoxChoice::Font(TextFont::Serif) => t!("Serif font"),
+    }
+}
+pub fn heading(h: Heading) -> &'static str {
+    match h {
+        Heading::Basic => t!("Basic"),
+        Heading::Arrows => t!("Arrows"),
+        Heading::Flowchart => t!("Flowchart"),
+        Heading::Callouts => t!("Call-outs"),
+    }
+}
+/// The name of a picker entry; empty for an id that is none.
+pub fn shape_name(id: &str) -> &'static str {
+    match id {
+        "rect" => t!("Rectangle"),
+        "roundrect" => t!("Rounded Rectangle"),
+        "oval" => t!("Oval"),
+        "snip1" => t!("Snip Single Corner"),
+        "snip2" => t!("Snip Same Side Corners"),
+        "snipdiag" => t!("Snip Diagonal Corners"),
+        "sniproundrect" => t!("Snip and Round Single Corner"),
+        "round1" => t!("Round Single Corner"),
+        "round2" => t!("Round Same Side Corners"),
+        "rounddiag" => t!("Round Diagonal Corners"),
+        "triangle" => t!("Triangle"),
+        "righttriangle" => t!("Right Triangle"),
+        "parallelogram" => t!("Parallelogram"),
+        "trapezoid" => t!("Trapezoid"),
+        "diamond" => t!("Diamond"),
+        "pentagon" => t!("Regular Pentagon"),
+        "hexagon" => t!("Hexagon"),
+        "heptagon" => t!("Heptagon"),
+        "octagon" => t!("Octagon"),
+        "decagon" => t!("Decagon"),
+        "dodecagon" => t!("Dodecagon"),
+        "pie" => t!("Pie"),
+        "chord" => t!("Chord"),
+        "teardrop" => t!("Teardrop"),
+        "frame" => t!("Frame"),
+        "halfframe" => t!("Half Frame"),
+        "lshape" => t!("L-Shape"),
+        "diagstripe" => t!("Diagonal Stripe"),
+        "cross" => t!("Cross"),
+        "plaque" => t!("Plaque"),
+        "can" => t!("Can"),
+        "cube" => t!("Cube"),
+        "bevel" => t!("Bevel"),
+        "rightarrow" => t!("Right Arrow"),
+        "leftarrow" => t!("Left Arrow"),
+        "uparrow" => t!("Up Arrow"),
+        "downarrow" => t!("Down Arrow"),
+        "leftrightarrow" => t!("Left-Right Arrow"),
+        "updownarrow" => t!("Up-Down Arrow"),
+        "quadarrow" => t!("Quad Arrow"),
+        "leftrightuparrow" => t!("Left-Right-Up Arrow"),
+        "bentarrow" => t!("Bent Arrow"),
+        "uturnarrow" => t!("U-Turn Arrow"),
+        "leftuparrow" => t!("Left-Up Arrow"),
+        "bentuparrow" => t!("Bent-Up Arrow"),
+        "curvedright" => t!("Curved Right Arrow"),
+        "curvedleft" => t!("Curved Left Arrow"),
+        "curvedup" => t!("Curved Up Arrow"),
+        "curveddown" => t!("Curved Down Arrow"),
+        "stripedarrow" => t!("Striped Right Arrow"),
+        "notchedarrow" => t!("Notched Right Arrow"),
+        "homeplate" => t!("Pentagon Arrow"),
+        "chevron" => t!("Chevron"),
+        "circulararrow" => t!("Circular Arrow"),
+        "rightarrowbox" => t!("Right Arrow Box"),
+        "leftarrowbox" => t!("Left Arrow Box"),
+        "uparrowbox" => t!("Up Arrow Box"),
+        "downarrowbox" => t!("Down Arrow Box"),
+        "leftrightarrowbox" => t!("Left-Right Arrow Box"),
+        "quadarrowbox" => t!("Quad Arrow Box"),
+        "process" => t!("Process"),
+        "alternateProcess" => t!("Alternate Process"),
+        "decision" => t!("Decision"),
+        "data" => t!("Data"),
+        "predefined" => t!("Predefined Process"),
+        "internalstorage" => t!("Internal Storage"),
+        "document" => t!("Document"),
+        "multidocument" => t!("Multidocument"),
+        "terminator" => t!("Terminator"),
+        "preparation" => t!("Preparation"),
+        "manualinput" => t!("Manual Input"),
+        "manualoperation" => t!("Manual Operation"),
+        "connector" => t!("Connector"),
+        "offpage" => t!("Off-page Connector"),
+        "card" => t!("Card"),
+        "tape" => t!("Punched Tape"),
+        "summingjunction" => t!("Summing Junction"),
+        "orjunction" => t!("Or"),
+        "collate" => t!("Collate"),
+        "sort" => t!("Sort"),
+        "extract" => t!("Extract"),
+        "merge" => t!("Merge"),
+        "storeddata" => t!("Stored Data"),
+        "delay" => t!("Delay"),
+        "sequentialstorage" => t!("Sequential Access Storage"),
+        "magneticDisk" => t!("Magnetic Disk"),
+        "directstorage" => t!("Direct Access Storage"),
+        "display" => t!("Display"),
+        "bubblerect" => t!("Rectangular Speech Bubble"),
+        "bubbleround" => t!("Rounded Speech Bubble"),
+        "bubbleoval" => t!("Oval Speech Bubble"),
+        "bubblecloud" => t!("Cloud Call-out"),
+        "callout1" => t!("Line Call-out 1"),
+        "callout2" => t!("Line Call-out 2"),
+        "callout3" => t!("Line Call-out 3"),
+        "accentcallout1" => t!("Accent Call-out 1"),
+        "accentcallout2" => t!("Accent Call-out 2"),
+        "accentcallout3" => t!("Accent Call-out 3"),
+        "barecallout1" => t!("No Border Call-out 1"),
+        "barecallout2" => t!("No Border Call-out 2"),
+        "barecallout3" => t!("No Border Call-out 3"),
+        "boxaccentcallout1" => t!("Border and Accent Call-out 1"),
+        "boxaccentcallout2" => t!("Border and Accent Call-out 2"),
+        "boxaccentcallout3" => t!("Border and Accent Call-out 3"),
+        "foldedCorner" => t!("Folded Corner"),
+        _ => "",
+    }
+}
+pub fn layer(to: Layer) -> &'static str {
+    match to {
+        Layer::Back => t!("To back"),
+        Layer::Backward => t!("One step back"),
+        Layer::Forward => t!("One step forward"),
+        Layer::Front => t!("To front"),
+    }
 }
 pub fn size_name(ix: usize) -> &'static str {
     match ix {
@@ -336,6 +727,25 @@ pub fn pin_borderless() -> &'static str {
 }
 pub fn pin_borderless_hint() -> &'static str {
     t!("Off: a pinned picture has a thin white line around it, so it stands out on a background of its own colour")
+}
+pub fn markdown() -> &'static str {
+    t!("Markdown in texts")
+}
+pub fn markdown_hint() -> &'static str {
+    t!("**bold** (Ctrl+B), *italic* (Ctrl+I), ~~struck~~ (Ctrl+Shift+X), `code` (Ctrl+E), # headers and - bullets")
+}
+pub fn style_tip(button: crate::annot::markup::Button) -> &'static str {
+    use crate::annot::markup::{Button, LineKind, Mark};
+    match button {
+        Button::Mark(Mark::Bold) => t!("Bold (Ctrl+B)"),
+        Button::Mark(Mark::Italic) => t!("Italic (Ctrl+I)"),
+        Button::Mark(Mark::Strike) => t!("Strikethrough (Ctrl+Shift+X)"),
+        Button::Mark(Mark::Code) => t!("Code (Ctrl+E)"),
+        Button::Block(LineKind::Header(1)) => t!("Large header"),
+        Button::Block(LineKind::Header(2)) => t!("Medium header"),
+        Button::Block(LineKind::Header(_)) => t!("Small header"),
+        Button::Block(_) => t!("Bullet list"),
+    }
 }
 pub fn ocr_saved() -> &'static str {
     t!("Saved")

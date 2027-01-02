@@ -15,6 +15,7 @@
 //! | `tone.rs` | those half floats as the sRGB bytes of a snip | pure |
 //! | `keys.rs` | Escape, Tab and F, and while annotating the tool, text and edit keys, taken away from the program under the overlay (a hook for those keys, only while the overlay is up) | the pure state machine and the decision |
 //! | `kept.rs` | the copies a Windows notification opens again, and the `hypersnip:snip/<id>` address it opens | a folder of the test's own; the address parser |
+//! | `buffer.rs` | the last ten pictures saved from a snip, to insert into a later one | a folder of the test's own |
 //! | `copy.rs` | `--copy <address>`: a kept snip or a GIF on the clipboard again, without a window (HyperIsland's Copy button) | the address parser |
 //! | `gif.rs` | the short GIF recording of a region: the frames taken fifteen times a second and written as only what changed | the pure parts (size, changed rectangle, delays) and a clip decoded again; the screen by a run |
 //! | `place.rs` | turns a toolkit window into a topmost cover of one monitor and holds its rectangle | the pure guard; the placing by a run |
@@ -23,6 +24,7 @@
 //! screenshot of every monitor in memory (width x height x 4 bytes each, about 33 MB for a 4K monitor) from the key to the end of the
 //! overlay, and nothing after it.
 
+pub mod buffer;
 pub mod capture;
 pub mod clip;
 pub mod copy;
@@ -34,6 +36,7 @@ pub mod hdr;
 pub mod keys;
 pub mod kept;
 pub mod model;
+pub mod pattern;
 pub mod place;
 pub mod save;
 pub mod tone;

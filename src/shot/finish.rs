@@ -181,8 +181,8 @@ pub fn crop_annotated(sources: &[Source], region: Rect, items: &[Item], connect_
 /// The real thing, for a thread of its own: the clipboard, the folder and the clock are the system's.
 pub fn run(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool, settings: &Settings, out: &Output) -> Made {
     let parts: Vec<Part<'_>> = sources.iter().map(Source::part).collect();
-    let dir = if settings.autosave { settings.save_folder() } else { None };
     let now = crate::snip::save::local_time();
+    let dir = if settings.autosave { settings.target_folder(&now) } else { None };
     #[cfg(debug_assertions)]
     if crate::testhook::no_clipboard() {
         let made = process_items(&parts, region, items, connect_steps, dir.as_deref(), &mut NullClipboard, &now, out);
@@ -200,8 +200,9 @@ pub fn run(sources: &[Source], region: Rect, items: &[Item], connect_steps: bool
 
 /// `Save`: writes the file to the save folder under the name for this moment. Runs on a thread of its own.
 pub fn save_now(file: &FileBytes, settings: &Settings, stem: &str) -> Result<std::path::PathBuf, String> {
-    let dir = settings.save_folder().ok_or_else(|| "the Pictures folder could not be found".to_string())?;
-    save_file(&dir, &file.bytes, stem, file.ext, &crate::snip::save::local_time()).map_err(|e| e.to_string())
+    let now = crate::snip::save::local_time();
+    let dir = settings.target_folder(&now).ok_or_else(|| "the Pictures folder could not be found".to_string())?;
+    save_file(&dir, &file.bytes, stem, file.ext, &now).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -295,7 +296,7 @@ mod tests {
         let region = Rect::new(-90, 10, -30, 60);
         let mut d = Doc::new(region, Rect::new(-100, 0, 0, 80), 1.0, Color(255, 0, 0));
         d.tool = Tool::Rect;
-        let mut it = d.new_item(Kind::Rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
+        let mut it = d.new_item(Kind::rect(FRect { l: -80.0, t: 20.0, r: -40.0, b: 50.0 }));
         it.width = 4.0;
         let mut clip = Fake::default();
         let made = process_items(&[part], region, &[it], false, None, &mut clip, &NOW, &out());
